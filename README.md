@@ -140,6 +140,24 @@ fx ask --image screenshot.png "What is in this screenshot?"
 
 Verified end-to-end with `fx` v0.0.21 against the live 212K server: parallel tool calls, prompt KV caching (`cache_read_tokens`), `--image` vision, and automatic context compaction (`FX_AUTO_COMPACT_PERCENT` shrinking a 24.7K-token session into a compact summary while preserving pre-compaction facts across resumed turns).
 
+## Persistent mode
+
+Persistent mode runs 2 passes on the same model for 1 reply. The first pass writes a draft. The second pass checks the draft against the request and returns the corrected answer. Persistent mode adds work and does not make replies faster.
+
+Select it with the standard field `"reasoning_effort": "persistent"` (or `"reasoning": {"effort": "persistent"}`) on `POST /v1/chat/completions`. The chat UI shows it as **Reasoning → Persistent**. The request works directly and through `ai.raygen.dev`.
+
+- Streaming and non-streaming requests both work. A streamed turn sends the role chunk at once, SSE comments while the passes run, then the whole answer, then the finish chunk. The finish chunk has `glimmer_persistent: {reason, passes}`.
+- Tools, tool results, images and long histories pass through. When a pass returns tool calls, the turn ends with `finish_reason: "tool_calls"`. The next request, with the tool results, starts a new Persistent turn.
+- `max_tokens` (or `max_completion_tokens`) is the budget for both passes together. The draft gets 40%. The default is 8,192 tokens. `glimmer_timeout_ms` sets the wall-clock budget: the default is 15 minutes and the maximum is 60 minutes.
+- Each streamed turn has a turn ID in the `X-Conversation-Id` response header. Send your own `glimmer-persistent-` plus 32 lowercase hex digits, or let the server make one. Use the ID to resume (`GET /v1/stream?conv_id=ID&from=BYTES`) or stop (`DELETE /v1/stream?conv_id=ID`) the turn. Through the gateway, add `&model=muse-glimmer-1.5-30b-uncensored`.
+- The server runs as many Persistent turns at the same time as it has slots (`--parallel`). It returns HTTP 503 when all of them are busy. Persistent mode needs a server without idle sleep.
+
+For `fx`, add the level to the model's `reasoning_efforts` (the example settings file already has it), then select it like the other levels:
+
+```json
+"persistent": { "reasoning_effort": "persistent" }
+```
+
 ## Files
 
 - `models/Muse-Glimmer-1.5-30B-Uncensored-IQ2_S-fd15-imat-fused.gguf` (active fused target)

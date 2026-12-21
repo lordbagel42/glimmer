@@ -22,7 +22,6 @@ import type { ChatProcessingStore } from '#lib/stores/chat/processing.svelte.ts'
 import { conversationsStore } from '#lib/stores/conversations/index.svelte.ts';
 import { modelsStore } from '#lib/stores/models/index.svelte.ts';
 import type { ApiStreamSession, ChatMessageTimings, DatabaseMessage } from '#lib/types/index.ts';
-import { streamIdentity } from '#lib/utils/index.ts';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 
 /**
@@ -225,8 +224,9 @@ export class ChatStreamManager {
 				// strip the optional ::model suffix, the sidebar set is keyed by the bare conv id
 				const sepIdx = s.conversation_id.indexOf(CONVERSATION_ID_SEPARATOR);
 				const bareId = sepIdx === -1 ? s.conversation_id : s.conversation_id.slice(0, sepIdx);
+				const index = lookupIds.indexOf(s.conversation_id);
 
-				running.add(bareId);
+				running.add(index >= 0 ? ids[index] : bareId);
 			}
 		}
 		this.host.activity.applyRemoteSnapshot(running);
@@ -253,7 +253,20 @@ export class ChatStreamManager {
 		// fetch the replay stream from byte 0, rebuild the assistant message from scratch.
 		// resolve the server side identity, fall back to streamIdentity when the caller does not
 		// pass a streamId. probeServerStream returns the full id (with ::model suffix when present)
-		const id = streamId || streamIdentity(convId, modelsStore.selectedModelName);
+		const id =
+			streamId ||
+			ChatService.resumeStreamIdentity(
+				convId,
+				ChatService.getStreamState(convId),
+				modelsStore.selectedModelName
+			);
+		const persistentId = ChatService.isPersistentStreamId(id) ? id : undefined;
+
+		if (persistentId && ChatService.persistentStreamId(convId) !== persistentId) {
+			unlock();
+
+			return;
+		}
 
 		let response: Response;
 
@@ -277,6 +290,13 @@ export class ChatStreamManager {
 			messages = await DatabaseService.getConversationMessages(convId);
 		} catch (e) {
 			console.error('attachServerStream load messages failed:', e);
+			unlock();
+
+			return;
+		}
+
+		if (persistentId && ChatService.persistentStreamId(convId) !== persistentId) {
+			void response.body?.cancel();
 			unlock();
 
 			return;
@@ -342,7 +362,7 @@ export class ChatStreamManager {
 		// message so we wipe and rebuild from byte 0
 		const existingContent = targetMessage.content ?? '';
 		const existingReasoning = targetMessage.reasoningContent ?? '';
-		const isAppendMode = existingContent.length > 0;
+		const isAppendMode = !persistentId && existingContent.length > 0;
 		// helper: write to the active store only when the attached conv is currently displayed.
 		// the lookup by message id is robust to reordering of activeMessages, two parallel attaches
 		// can no longer step on each other's indices
@@ -437,7 +457,8 @@ export class ChatStreamManager {
 						this.host.streamConnectionState = connState;
 					}
 				},
-				attachedModel
+				attachedModel,
+				persistentId
 			);
 		} catch (e) {
 			console.error('attachServerStream pipe crashed:', e);

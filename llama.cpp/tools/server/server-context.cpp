@@ -6825,6 +6825,370 @@ void server_context::set_video_decoder(const mtmd_helper_video_decoder * decoder
 // server_routes
 //
 
+namespace {
+constexpr int GLIMMER_PERSISTENT_DEFAULT_TOKENS = 8192;
+constexpr int GLIMMER_PERSISTENT_DEFAULT_MS = 15 * 60 * 1000;
+constexpr int GLIMMER_PERSISTENT_MAX_MS = 60 * 60 * 1000;
+constexpr size_t GLIMMER_PERSISTENT_MAX_BYTES = 1024 * 1024;
+std::atomic<int> glimmer_persistent_active{0};
+
+bool glimmer_is_persistent_value(const json & value) {
+    return value.is_string() && value.get<std::string>() == "persistent";
+}
+
+bool glimmer_is_persistent_effort(const json & body) {
+    if (body.contains("reasoning_effort") && glimmer_is_persistent_value(body["reasoning_effort"])) {
+        return true;
+    }
+    return body.contains("reasoning") && body["reasoning"].is_object() && body["reasoning"].contains("effort") &&
+        glimmer_is_persistent_value(body["reasoning"]["effort"]);
+}
+
+bool glimmer_is_persistent_request(const json & body) {
+    return body.contains("glimmer_reasoning_mode") || glimmer_is_persistent_effort(body);
+}
+
+std::string glimmer_new_persistent_id() {
+    static const char hex[] = "0123456789abcdef";
+    std::random_device rd;
+    std::string id = "glimmer-persistent-";
+    for (int i = 0; i < 32; ++i) {
+        id += hex[rd() & 15];
+    }
+    return id;
+}
+
+struct glimmer_persistent_turn {
+    // every turn counts itself; only the first max_active turns may run
+    explicit glimmer_persistent_turn(int max_active) : admitted(glimmer_persistent_active.fetch_add(1) < max_active) {}
+    ~glimmer_persistent_turn() {
+        reader.reset();
+        glimmer_persistent_active.fetch_sub(1);
+    }
+    const bool admitted;
+    std::unique_ptr<server_response_reader> reader;
+    json base; // the request without stream and budget fields, reused by both passes
+    std::chrono::steady_clock::time_point deadline;
+    std::string id;
+    std::string model;
+    std::string draft;
+    int64_t created = 0;
+    int pass = 0;
+    int total_limit = 0;
+    int generated = 0;
+    int input_tokens = 0;
+    bool stream = true;
+    bool include_usage = false;
+    bool draft_limited = false;
+    bool sent_intro = false;
+    bool done = false;
+    common_chat_msg answer;
+    std::string finish = "length";
+    std::string reason;
+
+    json chunk(json delta, json finish_reason = nullptr) const {
+        return json{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model},
+            {"choices", json::array({json{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", std::move(finish_reason)}}})}};
+    }
+
+    json usage() const {
+        return json{{"prompt_tokens", input_tokens}, {"completion_tokens", generated}, {"total_tokens", input_tokens + generated}};
+    }
+
+    json info() const {
+        return json{{"reason", reason}, {"passes", pass}};
+    }
+
+    std::string final_sse() const {
+        std::string out;
+        common_chat_msg empty;
+        empty.role = "assistant";
+        for (const auto & diff : common_chat_msg_diff::compute_diffs(empty, answer)) {
+            out += format_oai_sse(chunk(server_chat_msg_diff_to_json_oaicompat(diff)));
+        }
+        auto end = chunk(json::object(), finish);
+        end["glimmer_persistent"] = info();
+        if (include_usage) {
+            out += format_oai_sse(end);
+            end = json{{"id", id}, {"object", "chat.completion.chunk"}, {"created", created}, {"model", model},
+                {"choices", json::array()}};
+        }
+        end["usage"] = usage();
+        return out + format_oai_sse(end);
+    }
+
+    json final_json() const {
+        common_chat_msg msg = answer;
+        msg.role = "assistant";
+        return json{{"id", id}, {"object", "chat.completion"}, {"created", created}, {"model", model},
+            {"choices", json::array({json{{"index", 0}, {"message", msg.to_json_oaicompat()}, {"finish_reason", finish}}})},
+            {"usage", usage()}, {"glimmer_persistent", info()}};
+    }
+};
+} // namespace
+
+std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(const server_http_req & req, const json & body) {
+    const auto entered = std::chrono::steady_clock::now();
+    auto res = create_response(/* bypass_sleep = */ true);
+    auto fail = [&](const char * message, error_type type = ERROR_TYPE_INVALID_REQUEST) {
+        res->error(format_error_response(message, type));
+    };
+    if (params.sleep_idle_seconds >= 0 || !ctx_server.has_cap_chat()) {
+        fail("Persistent mode is available on an awake chat server without idle-sleep enabled", ERROR_TYPE_NOT_SUPPORTED);
+        return res;
+    }
+    if (body.contains("glimmer_reasoning_mode") && !glimmer_is_persistent_value(body["glimmer_reasoning_mode"])) {
+        fail("glimmer_reasoning_mode must be \"persistent\"");
+        return res;
+    }
+    const bool stream = body.value("stream", false);
+    if (body.value("n", 1) != 1 || body.value("continue_final_message", false) ||
+            !body.contains("messages") || !body["messages"].is_array() || body["messages"].empty()) {
+        fail("Persistent mode needs messages, n=1 and no answer continuation");
+        return res;
+    }
+    const auto & last = body["messages"].back();
+    const std::string last_role = last.is_object() ? last.value("role", "") : "";
+    if (last_role != "user" && last_role != "tool") {
+        fail("Persistent mode expects a last user or tool message");
+        return res;
+    }
+    auto turn = std::make_shared<glimmer_persistent_turn>(std::max(1, params.n_parallel));
+    if (!turn->admitted) {
+        fail("All Persistent turns are busy; try later", ERROR_TYPE_UNAVAILABLE);
+        return res;
+    }
+    int requested_tokens = body.value("max_completion_tokens", body.value("max_tokens", -1));
+    const int requested_ms = body.value("glimmer_timeout_ms", GLIMMER_PERSISTENT_DEFAULT_MS);
+    if ((requested_tokens != -1 && requested_tokens < 2) || requested_ms < 1 || requested_ms > GLIMMER_PERSISTENT_MAX_MS) {
+        fail("Persistent mode needs at least 2 output tokens and a wall budget from 1 to 3600000 ms");
+        return res;
+    }
+    turn->total_limit = requested_tokens == -1 ? GLIMMER_PERSISTENT_DEFAULT_TOKENS : requested_tokens;
+    turn->deadline = entered + std::chrono::milliseconds(requested_ms);
+    turn->stream = stream;
+    turn->include_usage = body.contains("stream_options") && body["stream_options"].is_object() &&
+        body["stream_options"].value("include_usage", false);
+    turn->base = body;
+    for (const char * key : {"stream", "stream_options", "glimmer_reasoning_mode", "glimmer_timeout_ms", "max_tokens",
+            "max_completion_tokens", "n", "logprobs", "top_logprobs", "n_probs"}) {
+        turn->base.erase(key);
+    }
+    if (glimmer_is_persistent_effort(body)) {
+        // each pass uses the server default reasoning effort
+        turn->base.erase("reasoning_effort");
+        turn->base.erase("reasoning");
+    }
+    turn->id = gen_chatcmplid();
+    turn->model = meta->model_name;
+    turn->created = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+
+    if (stream) {
+        // reuse a fresh client turn ID, else make one so a client behind a proxy can still reattach and stop
+        std::string turn_key = server_stream_conv_id_from_headers(req.headers);
+        if (!server_stream_is_persistent_id(turn_key)) {
+            turn_key = glimmer_new_persistent_id();
+        }
+        if (!res->set_req(&req, turn_key)) {
+            fail("Persistent turn ID already used, cancelled, or temporarily unavailable");
+            return res;
+        }
+        res->headers["X-Conversation-Id"] = turn_key;
+    } else {
+        res->set_req(&req, "");
+    }
+
+    auto step = [this, turn, outer = res.get()](std::string & out) {
+        const auto expired = [&] { return std::chrono::steady_clock::now() >= turn->deadline; };
+        const auto terminate = [&](const char * why, const char * finish, common_chat_msg answer = {}) {
+            turn->reader.reset();
+            turn->done = true;
+            turn->reason = why;
+            turn->finish = finish;
+            turn->answer = std::move(answer);
+            if (turn->stream) {
+                out = turn->final_sse();
+            }
+            return true;
+        };
+        if (outer->should_stop()) {
+            turn->reader.reset();
+            return false;
+        }
+        if (turn->done) {
+            if (turn->stream) {
+                out = "data: [DONE]\n\n";
+            }
+            return false;
+        }
+        if (!turn->sent_intro) {
+            turn->sent_intro = true;
+            if (turn->stream) {
+                out = format_oai_sse(turn->chunk({{"role", "assistant"}}));
+            }
+            return true;
+        }
+        if (expired()) {
+            return terminate("deadline", "length");
+        }
+        try {
+            if (!turn->reader) {
+                json input = turn->base;
+                if (turn->pass == 1) {
+                    auto & messages = input["messages"];
+                    if (!turn->draft.empty()) {
+                        messages.push_back({{"role", "assistant"}, {"content", turn->draft}});
+                    }
+                    const std::string note = turn->draft.empty() ? "No usable draft was produced. " :
+                        (turn->draft_limited ? "The preceding draft is incomplete. " : "The preceding answer is a draft. ");
+                    const std::string revise = note + "Check the original request against the available evidence. "
+                        "Correct errors and missing requirements. If a tool call is needed to verify or finish the work, make it. "
+                        "Otherwise return only your best answer to the original request; state any uncertainty that remains.";
+                    auto & tail = messages.back();
+                    if (turn->draft.empty() && tail.value("role", "") == "user" && tail.contains("content") && tail["content"].is_string()) {
+                        tail["content"] = tail["content"].get<std::string>() + "\n\n" + revise;
+                    } else {
+                        messages.push_back({{"role", "user"}, {"content", revise}});
+                    }
+                }
+                const int draft_budget = std::max(1, turn->total_limit * 2 / 5);
+                const int step_budget = turn->pass == 0 ? draft_budget : turn->total_limit - draft_budget;
+                input["max_tokens"] = step_budget;
+                input["stream"] = false; // only the outer response is user-visible
+                input["cache_prompt"] = true;
+                input["reasoning_format"] = "auto";
+                std::vector<raw_buffer> files;
+                common_chat_session chat;
+                const auto parsed = oaicompat_chat_params_parse(
+                    ctx_server.vocab, input, meta->chat_params, files, chat);
+                server_task task(SERVER_TASK_TYPE_COMPLETION);
+                if (chat.has_template()) {
+                    task.tokens = tokenize_chat_prompt(ctx_server.vocab, ctx_server.mctx, chat,
+                        files, params.chat_input_special, ctx_server.init_opt);
+                } else {
+                    auto tokens = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, parsed.at("prompt"),
+                        true, true, ctx_server.init_opt);
+                    if (tokens.size() != 1) {
+                        return terminate("unsupported_prompt", "length");
+                    }
+                    task.tokens = std::move(tokens[0]);
+                }
+                // fit the pass in the slot; reject rather than slide the original goal out of the context
+                const int room = meta->slot_n_ctx - task.n_tokens() - 1;
+                if (room < 1) {
+                    return terminate("context_limit", "length");
+                }
+                task.params = server_schema::eval_llama_cmpl_schema(ctx_server.vocab, params, meta->logit_bias_eog, parsed);
+                task.params.n_predict = std::min(step_budget, room);
+                task.params.res_type = TASK_RESPONSE_TYPE_OAI_CHAT;
+                task.params.oaicompat_cmpl_id = turn->id;
+                task.params.oaicompat_model = turn->model;
+                task.apply_chat_session(chat);
+                // the queue wait is part of the outer wall clock; do not enter a non-cancellable server-awake wait here
+                auto rd = std::make_unique<server_response_reader>(queue_tasks, queue_results, HTTP_POLLING_SECONDS);
+                task.id = rd->get_new_id();
+                if (outer->should_stop()) {
+                    return false;
+                }
+                if (expired()) {
+                    return terminate("deadline", "length");
+                }
+                std::vector<server_task> tasks;
+                tasks.push_back(std::move(task));
+                if (!outer->dispatch_if_live([&] {
+                    if (expired()) {
+                        return false;
+                    }
+                    rd->post_tasks(std::move(tasks), chat);
+                    return true;
+                })) {
+                    if (outer->should_stop()) {
+                        return false;
+                    }
+                    return terminate("deadline", "length");
+                }
+                turn->reader = std::move(rd);
+                ++turn->pass;
+                if (turn->stream) {
+                    out = ": glimmer persistent step " + std::to_string(turn->pass) + "\n\n";
+                }
+                return true;
+            }
+            // wake at least every second, for keepalives and cancellation; a running kernel may finish its current batch
+            const auto ping = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            auto result = turn->reader->next([&] {
+                return outer->should_stop() || expired() || std::chrono::steady_clock::now() >= ping;
+            });
+            if (outer->should_stop()) {
+                turn->reader.reset();
+                return false;
+            }
+            if (expired()) {
+                return terminate("deadline", "length");
+            }
+            if (!result) {
+                if (turn->stream) {
+                    out = ": glimmer persistent keepalive\n\n";
+                }
+                return true;
+            }
+            if (result->is_error()) {
+                return terminate("generation_error", "length");
+            }
+            auto * final = dynamic_cast<server_task_result_cmpl_final *>(result.get());
+            if (!final) {
+                return true;
+            }
+            common_chat_msg msg = final->oaicompat_msg;
+            msg.role = "assistant";
+            const std::string text = msg.render_content();
+            if (text.size() > GLIMMER_PERSISTENT_MAX_BYTES) {
+                return terminate("answer_size_limit", "length");
+            }
+            turn->generated += final->n_decoded;
+            turn->input_tokens += final->n_prompt_tokens;
+            const bool limited = final->truncated || (final->stop != STOP_TYPE_EOS && final->stop != STOP_TYPE_WORD);
+            turn->reader.reset();
+            if (!msg.tool_calls.empty()) {
+                // the client runs the tools; its next request starts a new Persistent turn
+                return terminate(limited ? "token_limit" : "tool_calls", limited ? "length" : "tool_calls", std::move(msg));
+            }
+            if (turn->pass == 1) {
+                turn->draft = text;
+                turn->draft_limited = limited;
+                if (turn->stream) {
+                    out = ": glimmer persistent checking draft\n\n";
+                }
+                return true;
+            }
+            if (text.empty()) {
+                return terminate("no_answer", "length");
+            }
+            return terminate(limited ? "token_limit" : "revised", limited ? "length" : "stop", std::move(msg));
+        } catch (const std::exception & e) {
+            SRV_WRN("Persistent pass failed: %s\n", e.what());
+            return terminate("generation_error", "length");
+        }
+    };
+
+    if (!stream) {
+        std::string ignored;
+        while (step(ignored)) {
+        }
+        if (turn->done) {
+            res->ok(turn->final_json());
+        } else {
+            fail("Persistent turn stopped", ERROR_TYPE_SERVER);
+        }
+        return res;
+    }
+    res->status = 200;
+    res->content_type = "text/event-stream";
+    res->set_next(std::move(step));
+    return res;
+}
+
 std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             const server_http_req & req,
             server_task_type type,
@@ -6839,6 +7203,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
     auto & rd = res->rd;
     auto & params = this->params;
 
+    if (server_stream_is_persistent_id(server_stream_conv_id_from_headers(req.headers))) {
+        res->error(format_error_response("Persistent turn IDs are reserved for Persistent chat", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    }
     res->set_req(&req); // will also set spipe if needed
 
     if (!ctx_server.has_cap_chat()) {
@@ -7209,6 +7577,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "default_generation_settings", default_generation_settings_for_props },
         { "total_slots",                 params.n_parallel },
         { "model_alias",                 meta.model_name },
+        { "glimmer_persistent_reasoning", params.sleep_idle_seconds < 0 && !params.embedding },
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
         { "modalities",                  json {
@@ -7550,9 +7919,12 @@ void server_routes::init_routes() {
     };
 
     this->post_chat_completions = [this](const server_http_req & req) {
-        auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        if (glimmer_is_persistent_request(body)) {
+            return handle_persistent_chat(req, body);
+        }
+        auto res = create_response(); // preserve ordinary model-awake lifetime
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,

@@ -52,7 +52,11 @@ export function useReasoningMenu(): UseReasoningMenuReturn {
 			);
 		}
 
-		return modelsStore.props.supportsThinking || modelSupportsThinkingFromMessages;
+		return (
+			modelsStore.props.supportsThinking ||
+			modelsStore.props.supportsPersistentReasoning ||
+			modelSupportsThinkingFromMessages
+		);
 	});
 	// the model the next request goes to, as getApiOptions() resolves it
 	const modelId = $derived(modelsStore.selectedModelName ?? '');
@@ -112,6 +116,8 @@ export function useReasoningMenu(): UseReasoningMenuReturn {
 		},
 		tokenLabel(level: ReasoningEffortLevel): string | null {
 			if (level.value === ReasoningEffort.DEFAULT) return 'Model default';
+
+			if (level.value === ReasoningEffort.PERSISTENT) return 'Checks and revises · text only';
 
 			if (hasTemplateLevels) return null;
 

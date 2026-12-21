@@ -10,5 +10,6 @@ export enum ReasoningEffort {
 	MEDIUM = 'medium',
 	MINIMAL = 'minimal',
 	OFF = 'off',
+	PERSISTENT = 'persistent',
 	XHIGH = 'xhigh'
 }

@@ -54,6 +54,10 @@ export class ModelPropsManager {
 	/** Props requests in flight, a second caller awaits the same request. */
 	private fetching = new SvelteMap<string, Promise<ApiLlamaCppServerProps | null>>();
 
+	get supportsPersistentReasoning(): boolean {
+		return !serverStore.isRouterMode && serverStore.props?.glimmer_persistent_reasoning === true;
+	}
+
 	/**
 	 * Whether the selected model's chat template supports thinking/reasoning.
 	 * Uses heuristic detection on the model's chat_template from /props.
@@ -257,19 +261,26 @@ export class ModelPropsManager {
 
 		const levels: string[] = props?.chat_template_caps?.reasoning_effort_levels ?? [];
 
-		return levels.filter((level): level is ReasoningEffort => level in REASONING_EFFORT_LABELS);
+		return levels.filter(
+			(level): level is ReasoningEffort =>
+				level !== ReasoningEffort.PERSISTENT && level in REASONING_EFFORT_LABELS
+		);
 	}
 
 	/** Reasoning menu of the model: the template levels, or the token budget levels. */
 	getReasoningLevels(modelId: string): ReasoningEffortLevel[] {
 		const efforts = this.getReasoningEfforts(modelId);
+		const levels =
+			efforts.length === 0
+				? REASONING_EFFORT_BUDGET_LEVELS
+				: [
+						...REASONING_EFFORT_BASE_LEVELS,
+						...efforts.map((value) => ({ label: REASONING_EFFORT_LABELS[value], value }))
+					];
 
-		if (efforts.length === 0) return REASONING_EFFORT_BUDGET_LEVELS;
-
-		return [
-			...REASONING_EFFORT_BASE_LEVELS,
-			...efforts.map((value) => ({ label: REASONING_EFFORT_LABELS[value], value }))
-		];
+		return this.supportsPersistentReasoning
+			? [...levels, { label: 'Persistent', value: ReasoningEffort.PERSISTENT }]
+			: levels;
 	}
 
 	isModelPropsFetching(modelId: string): boolean {

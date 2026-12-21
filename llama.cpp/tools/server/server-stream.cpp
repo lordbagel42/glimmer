@@ -3,7 +3,9 @@
 #include "server-http.h"
 #include "server-queue.h"
 
+#include <algorithm>
 #include <chrono>
+#include <string_view>
 #include <memory>
 #include <utility>
 #include <shared_mutex>
@@ -13,6 +15,7 @@ constexpr int64_t STREAM_SESSION_TTL_SECONDS         = 300;
 constexpr size_t  STREAM_SESSION_MAX_BYTES           = 4 * 1024 * 1024;
 constexpr int64_t STREAM_SESSION_GC_INTERVAL_SECONDS = 60;
 constexpr int64_t STREAM_READ_WAKE_INTERVAL_MS       = 200;
+constexpr size_t PERSISTENT_ID_CAPACITY = 1024;
 
 int64_t now_seconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -47,9 +50,11 @@ public:
 
 private:
     void gc_loop();
+    void prune_persistent_ids(); // called with map_mu held
 
     mutable std::shared_mutex                           map_mu;
     std::unordered_map<std::string, stream_session_ptr> sessions; // key: conversation_id
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> persistent_ids;
     std::thread                                         gc_thread;
     bool                                                running;
     std::mutex                                          gc_wake_mu;
@@ -184,9 +189,15 @@ int64_t stream_session::completed_at() const {
 }
 
 void stream_session::cancel() {
+    std::lock_guard<std::mutex> lock(mu);
     // the should_stop closure on both the producer and any HTTP reader polls is_cancelled()
     // so flipping this is the only signal needed to unwind both sides
     cancelled.store(true, std::memory_order_release);
+}
+
+bool stream_session::dispatch_if_live(const std::function<bool()> & submit) {
+    std::lock_guard<std::mutex> lock(mu);
+    return !done && !is_cancelled() && submit();
 }
 
 bool stream_session::is_cancelled() const {
@@ -201,6 +212,27 @@ stream_session_manager::~stream_session_manager() {
     stop_gc();
 }
 
+bool server_stream_is_persistent_id(const std::string & id) {
+    constexpr std::string_view prefix = "glimmer-persistent-";
+    if (id.size() != prefix.size() + 32 || id.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    return std::all_of(id.begin() + prefix.size(), id.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
+void stream_session_manager::prune_persistent_ids() {
+    const auto cutoff = std::chrono::steady_clock::now() - std::chrono::seconds(STREAM_SESSION_TTL_SECONDS);
+    for (auto it = persistent_ids.begin(); it != persistent_ids.end();) {
+        if (it->second <= cutoff) {
+            it = persistent_ids.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 stream_session_ptr stream_session_manager::create_or_replace(const std::string & conversation_id) {
     // evict any previous session on the same conv, this guarantees the invariant
     // "one conv = at most one live session" and propagates cancel to its producer
@@ -209,6 +241,15 @@ stream_session_ptr stream_session_manager::create_or_replace(const std::string &
     {
         std::unique_lock<std::shared_mutex> lock(map_mu);
         auto it = sessions.find(conversation_id);
+        // Persistent streams have turn-scoped keys. Never replace a claimed turn, and
+        // reject a delayed POST if the same turn's Stop arrived before initialization.
+        if (server_stream_is_persistent_id(conversation_id)) {
+            prune_persistent_ids();
+            if (it != sessions.end() || persistent_ids.size() >= PERSISTENT_ID_CAPACITY ||
+                    !persistent_ids.emplace(conversation_id, std::chrono::steady_clock::now()).second) {
+                return nullptr;
+            }
+        }
         if (it != sessions.end()) {
             previous = it->second;
             it->second = fresh;
@@ -262,6 +303,15 @@ void stream_session_manager::evict_and_cancel(const std::string & conversation_i
     {
         std::unique_lock<std::shared_mutex> lock(map_mu);
         auto it = sessions.find(conversation_id);
+        if (server_stream_is_persistent_id(conversation_id)) {
+            prune_persistent_ids();
+            if (persistent_ids.size() < PERSISTENT_ID_CAPACITY) {
+                persistent_ids[conversation_id] = std::chrono::steady_clock::now();
+            }
+            if (it == sessions.end()) {
+                return;
+            }
+        }
         if (it == sessions.end()) {
             std::string live;
             for (const auto & kv : sessions) {
@@ -388,6 +438,10 @@ stream_pipe_producer::~stream_pipe_producer() {
 
 bool stream_pipe_producer::write(const char * data, size_t len) {
     return session_->append(data, len);
+}
+
+bool stream_pipe_producer::dispatch_if_live(const std::function<bool()> & submit) {
+    return session_->dispatch_if_live(submit);
 }
 
 stream_pipe_producer * stream_pipe_producer::create(stream_session_ptr session) {
@@ -563,24 +617,36 @@ std::string server_stream_conv_id_from_headers(const std::map<std::string, std::
     return std::string();
 }
 
-static stream_pipe_producer * server_stream_create_spipe(const std::map<std::string, std::string> & headers) {
-    std::string conversation_id = server_stream_conv_id_from_headers(headers);
+static stream_pipe_producer * server_stream_create_spipe(const std::string & conversation_id) {
     SRV_TRC("conv_id=%s (empty=%d)\n", conversation_id.c_str(), conversation_id.empty() ? 1 : 0);
     if (conversation_id.empty()) {
         return nullptr;
     }
     auto session = g_stream_sessions.create_or_replace(conversation_id);
-    return stream_pipe_producer::create(session);
+    return session ? stream_pipe_producer::create(session) : nullptr;
 }
 
 //
 // server_res_spipe
 //
 
-void server_res_spipe::set_req(const server_http_req * req) {
-    this->req = req;
+bool server_res_spipe::set_req(const server_http_req * req) {
     // optionally attach spipe to the response when X-Conversation-Id is present
-    spipe.reset(server_stream_create_spipe(req->headers));
+    return set_req(req, server_stream_conv_id_from_headers(req->headers));
+}
+
+bool server_res_spipe::set_req(const server_http_req * req, const std::string & conv_id) {
+    this->req = req;
+    this->conv_id = conv_id;
+    spipe.reset(server_stream_create_spipe(conv_id));
+    return spipe || !server_stream_is_persistent_id(conv_id);
+}
+
+bool server_res_spipe::dispatch_if_live(const std::function<bool()> & submit) {
+    if (!spipe) {
+        return !should_stop() && submit();
+    }
+    return spipe->dispatch_if_live(submit);
 }
 
 bool server_res_spipe::conn_alive() {
@@ -605,7 +671,7 @@ void server_res_spipe::on_complete() {
     // started, typically a params validation throw. evict the session installed by set_req()
     // so the failed request leaves nothing behind for discovery or replay
     if (!next_orig) {
-        g_stream_sessions.evict(server_stream_conv_id_from_headers(req->headers));
+        g_stream_sessions.evict(conv_id);
         return;
     }
     std::string chunk;

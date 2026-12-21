@@ -16,6 +16,7 @@ export const REASONING_EFFORT_LABELS: Record<string, string> = {
 	[ReasoningEffort.MEDIUM]: 'Medium',
 	[ReasoningEffort.MINIMAL]: 'Minimal',
 	[ReasoningEffort.OFF]: 'Off',
+	[ReasoningEffort.PERSISTENT]: 'Persistent',
 	[ReasoningEffort.XHIGH]: 'Extra High'
 };
 

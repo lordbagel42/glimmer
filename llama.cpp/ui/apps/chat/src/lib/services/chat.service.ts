@@ -68,6 +68,7 @@ export interface ApiMessageConversionOptions {
 
 interface ResumableStreamState {
 	bytesReceived: number;
+	streamId?: string;
 	updatedAt: number;
 
 	// model frozen at POST time, lets a reload rebuild the exact conv::model identity the
@@ -91,7 +92,7 @@ export class ChatService {
 
 	private static streamStateSaveTrackers = new Map<
 		string,
-		{ lastSavedAt: number; model: string | null; pendingBytes: number | null }
+		{ lastSavedAt: number; model: string | null; pendingBytes: number | null; streamId?: string }
 	>();
 
 	/**
@@ -121,14 +122,18 @@ export class ChatService {
 		}
 	}
 
-	/**
-	 * Cancels the server-side replay buffer for a conversation, freeing its slot.
-	 */
-	static async cancelServerStream(conversationId: string, model?: string | null): Promise<void> {
+	static async cancelServerStream(
+		conversationId: string,
+		model?: string | null,
+		turnId?: string
+	): Promise<void> {
 		if (!conversationId) return;
 
 		try {
-			const id = streamIdentity(conversationId, model);
+			const id =
+				turnId ??
+				ChatService.persistentStreamId(conversationId) ??
+				streamIdentity(conversationId, model);
 
 			await fetch(ChatService.buildStreamUrl(id), {
 				headers: getAuthHeaders(),
@@ -399,12 +404,12 @@ export class ChatService {
 
 		if (!tracker || tracker.pendingBytes === null) return;
 
-		const { model, pendingBytes } = tracker;
+		const { model, pendingBytes, streamId } = tracker;
 
 		tracker.lastSavedAt = Date.now();
 		tracker.pendingBytes = null;
 
-		ChatService.writeStreamState(conversationId, pendingBytes, model);
+		ChatService.writeStreamState(conversationId, pendingBytes, model, streamId);
 	}
 
 	/**
@@ -485,8 +490,20 @@ export class ChatService {
 		conversationId?: string,
 		abortSignal?: AbortSignal,
 		onConnectionState?: (state: StreamConnectionState) => void,
-		streamModel?: string | null
+		streamModel?: string | null,
+		persistentId?: string
 	): Promise<void> {
+		if (
+			abortSignal?.aborted ||
+			(persistentId &&
+				conversationId &&
+				ChatService.persistentStreamId(conversationId) !== persistentId)
+		) {
+			void response.body?.cancel();
+
+			return;
+		}
+
 		let reader = response.body?.getReader();
 
 		if (!reader) {
@@ -510,7 +527,7 @@ export class ChatService {
 		const encoder = new TextEncoder();
 
 		if (conversationId) {
-			ChatService.saveStreamState(conversationId, 0, streamModel);
+			ChatService.saveStreamState(conversationId, 0, streamModel, persistentId);
 		}
 
 		onConnectionState?.(StreamConnectionState.STREAMING);
@@ -522,6 +539,7 @@ export class ChatService {
 		let lastTimings: ChatMessageTimings | undefined;
 		// why the model stopped, length once the output limit cut the answer
 		let finishReason: string | undefined;
+		let persistentReason: string | undefined;
 		let streamFinished = false;
 		let modelEmitted = false;
 		let idEmitted = false;
@@ -652,8 +670,21 @@ export class ChatService {
 					if (conversationId) {
 						const tailBytes = encoder.encode(chunk).byteLength;
 
-						bytesParsed = segmentStartOffset + segmentBytesRead - tailBytes;
-						ChatService.saveStreamStateThrottled(conversationId, bytesParsed, streamModel);
+						if (persistentId) {
+							// A TextDecoder may still hold partial UTF-8 bytes. Measure the
+							// exact network offset of the last complete SSE line instead.
+							const lastLF = value?.lastIndexOf(10) ?? -1;
+
+							if (lastLF >= 0 && value) {
+								bytesParsed = segmentStartOffset + segmentBytesRead - value.byteLength + lastLF + 1;
+							}
+						} else {
+							bytesParsed = segmentStartOffset + segmentBytesRead - tailBytes;
+						}
+
+						if (!persistentId || ChatService.persistentStreamId(conversationId) === persistentId) {
+							ChatService.saveStreamStateThrottled(conversationId, bytesParsed, streamModel);
+						}
 					}
 
 					for (const line of lines) {
@@ -673,6 +704,8 @@ export class ChatService {
 								const choice = parsed.choices?.[0];
 
 								if (choice?.finish_reason) finishReason = choice.finish_reason;
+
+								if (parsed.glimmer_persistent) persistentReason = parsed.glimmer_persistent.reason;
 
 								const content = choice?.delta?.content;
 								const reasoningContent = choice?.delta?.reasoning_content;
@@ -771,10 +804,13 @@ export class ChatService {
 
 					resumeAttempts++;
 
-					const response = await ChatService.resumeStream(
-						conversationId,
-						abortSignal,
-						streamModel
+					const response = await (
+						persistentId
+							? fetch(ChatService.buildStreamUrl(persistentId, bytesParsed), {
+									headers: getAuthHeaders(),
+									signal: abortSignal
+								})
+							: ChatService.resumeStream(conversationId, abortSignal, streamModel)
 					).catch(() => null);
 
 					// an abort landing during the resume request is intentional, not a lost connection
@@ -831,8 +867,23 @@ export class ChatService {
 			if (streamFinished) {
 				finalizeOpenToolCallBatch();
 
-				if (conversationId) {
+				if (
+					conversationId &&
+					(!persistentId || ChatService.persistentStreamId(conversationId) === persistentId)
+				) {
 					ChatService.clearStreamState(conversationId);
+				}
+
+				if (persistentId && (!persistentReason || !aggregatedContent)) {
+					onError?.(
+						new Error(
+							persistentReason
+								? `Persistent didn't finish: ${persistentReason.replaceAll('_', ' ')}`
+								: 'Persistent stream ended without a completion result'
+						)
+					);
+
+					return;
 				}
 
 				const finalToolCalls =
@@ -864,6 +915,10 @@ export class ChatService {
 				/* ignore */
 			}
 		}
+	}
+
+	static isPersistentStreamId(id: string): boolean {
+		return /^glimmer-persistent-[0-9a-f]{32}$/.test(id);
 	}
 
 	/**
@@ -927,6 +982,16 @@ export class ChatService {
 		// a tool call cut off by Stop can still sit on the message: the server
 		// would reject the whole request on its arguments
 		return dropIncompleteToolCalls(converted);
+	}
+
+	/**
+	 * Cancels the server-side replay buffer for a conversation, freeing its slot.
+	 */
+	static persistentStreamId(conversationId: string): string | undefined {
+		return (
+			ChatService.streamStateSaveTrackers.get(conversationId)?.streamId ??
+			ChatService.getStreamState(conversationId)?.streamId
+		);
 	}
 
 	/**
@@ -1051,6 +1116,8 @@ export class ChatService {
 		state: ResumableStreamState | null,
 		fallbackModel: string | null
 	): string {
+		if (state?.streamId) return state.streamId;
+
 		const model = state && state.model !== undefined ? state.model : fallbackModel;
 
 		return streamIdentity(conversationId, model);
@@ -1063,17 +1130,19 @@ export class ChatService {
 	static saveStreamState(
 		conversationId: string,
 		bytesReceived: number,
-		model?: string | null
+		model?: string | null,
+		streamId?: string
 	): void {
 		if (!conversationId) return;
 
-		ChatService.writeStreamState(conversationId, bytesReceived, model);
+		ChatService.writeStreamState(conversationId, bytesReceived, model, streamId);
 		// record the write so a throttled save landing inside the interval
 		// holds its value pending instead of re-writing
 		ChatService.streamStateSaveTrackers.set(conversationId, {
 			lastSavedAt: Date.now(),
 			model: model ?? null,
-			pendingBytes: null
+			pendingBytes: null,
+			streamId
 		});
 	}
 
@@ -1098,7 +1167,7 @@ export class ChatService {
 		if (Date.now() - tracker.lastSavedAt >= ChatService.STREAM_STATE_SAVE_INTERVAL_MS) {
 			tracker.lastSavedAt = Date.now();
 			tracker.pendingBytes = null;
-			ChatService.writeStreamState(conversationId, bytesReceived, model);
+			ChatService.writeStreamState(conversationId, bytesReceived, model, tracker.streamId);
 		} else {
 			tracker.pendingBytes = bytesReceived;
 		}
@@ -1175,6 +1244,7 @@ export class ChatService {
 			onReasoningChunk,
 			onTimings,
 			onToolCallChunk,
+			persistentReasoning,
 			presence_penalty,
 			reasoningEffort,
 			// Penalty parameters
@@ -1344,6 +1414,22 @@ export class ChatService {
 			}
 		}
 
+		if (signal?.aborted) return;
+
+		let persistentId: string | undefined;
+
+		if (persistentReasoning) {
+			if (!stream || !conversationId || continueFinalMessage || tools?.length) {
+				throw new Error('Persistent needs a new text-only reply without tools.');
+			}
+
+			requestBody.glimmer_reasoning_mode = 'persistent';
+			const bytes = crypto.getRandomValues(new Uint8Array(16));
+
+			persistentId =
+				'glimmer-persistent-' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+		}
+
 		try {
 			const headers: Record<string, string> = { ...getJsonHeaders() };
 
@@ -1351,10 +1437,11 @@ export class ChatService {
 			// server side replay buffer and powers discoverActiveStream on tab reopen. with an explicit
 			// model the ::model suffix keeps the per model session distinct
 			if (stream && conversationId) {
-				headers[HEADERS.X_CONVERSATION_ID_HEADER] = streamIdentity(conversationId, options.model);
+				headers[HEADERS.X_CONVERSATION_ID_HEADER] =
+					persistentId ?? streamIdentity(conversationId, options.model);
 				// persist the pending stream before the fetch: a reload during the model load or
 				// the prompt processing must still find its way back to the session once it exists
-				ChatService.saveStreamState(conversationId, 0, options.model ?? null);
+				ChatService.saveStreamState(conversationId, 0, options.model ?? null, persistentId);
 			}
 
 			const response = await fetch(serverUrl(API_CHAT.COMPLETIONS), {
@@ -1367,7 +1454,10 @@ export class ChatService {
 			if (!response.ok) {
 				// a rejected request (including one cancelled by a stop during the model load)
 				// leaves nothing to resume
-				if (conversationId) {
+				if (
+					conversationId &&
+					(!persistentId || ChatService.persistentStreamId(conversationId) === persistentId)
+				) {
 					ChatService.clearStreamState(conversationId);
 				}
 
@@ -1394,7 +1484,8 @@ export class ChatService {
 					conversationId,
 					signal,
 					onConnectionState,
-					options.model
+					options.model,
+					persistentId
 				);
 
 				return;
@@ -1825,12 +1916,14 @@ export class ChatService {
 	private static writeStreamState(
 		conversationId: string,
 		bytesReceived: number,
-		model?: string | null
+		model?: string | null,
+		streamId?: string
 	): void {
 		try {
 			const state: ResumableStreamState = {
 				bytesReceived,
 				model: model ?? null,
+				streamId,
 				updatedAt: Date.now()
 			};
 

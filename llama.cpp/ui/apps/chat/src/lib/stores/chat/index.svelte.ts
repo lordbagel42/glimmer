@@ -460,7 +460,9 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		);
 		const budgetTokens = REASONING_EFFORT_TOKENS[effort];
 
-		if (effort !== ReasoningEffort.DEFAULT) {
+		if (effort === ReasoningEffort.PERSISTENT) {
+			apiOptions.persistentReasoning = true;
+		} else if (effort !== ReasoningEffort.DEFAULT) {
 			apiOptions.enableThinking = effort !== ReasoningEffort.OFF;
 		}
 
@@ -974,6 +976,24 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 	async stopGenerationForChat(convId: string): Promise<void> {
 		// before the first await: the flow winding down must find no queued message to send
 		this.returnQueuedMessages(convId);
+		const persistentId = ChatService.persistentStreamId(convId);
+
+		if (persistentId) {
+			// Target this exact turn before any await; a late Stop must not resolve a new ID.
+			const savePartial = this.savePartialResponseIfNeeded(convId);
+
+			void ChatService.cancelServerStream(convId, null, persistentId);
+			ChatService.clearStreamState(convId);
+			this.streams.cancelResumeRetry(convId);
+			this.abortRequest(convId);
+			this.setChatLoading(convId, false);
+			this.clearChatStreaming(convId);
+			this.processing.setState(convId, null);
+			await savePartial;
+
+			return;
+		}
+
 		await this.savePartialResponseIfNeeded(convId);
 		// tell the server to stop the generation, not just drop the HTTP socket. without this the
 		// detached drain keeps producing tokens until eos or max_tokens. use the frozen identity
@@ -1334,7 +1354,8 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 		const toolPolicy = this.toolPolicy();
 
 		// a plain chat sends the classic request below
-		if (agentMode.enabled) {
+		// Persistent is one text-only server turn; do not launch the browser's tool loop.
+		if (agentMode.enabled && !this.getApiOptions().persistentReasoning) {
 			const agenticResult = await agenticStore.runAgenticFlow({
 				callbacks: streamCallbacks,
 				conversationId: convId,

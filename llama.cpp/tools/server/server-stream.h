@@ -48,6 +48,7 @@ struct stream_session {
     int64_t completed_at() const;   // 0 while alive, unix seconds after finalize
 
     void cancel();
+    bool dispatch_if_live(const std::function<bool()> & submit);
 
 private:
     mutable std::mutex      mu;
@@ -82,6 +83,7 @@ struct stream_pipe_producer : stream_pipe {
 
     bool write(const char * data, size_t len);
 
+    bool dispatch_if_live(const std::function<bool()> & submit);
     static stream_pipe_producer * create(stream_session_ptr session);
 
 private:
@@ -103,6 +105,8 @@ server_http_context::handler_t server_stream_make_lookup_handler();
 server_http_context::handler_t server_stream_make_delete_handler();
 
 // extract the X-Conversation-Id header value (case-insensitive), empty when absent
+bool server_stream_is_persistent_id(const std::string & id);
+
 std::string server_stream_conv_id_from_headers(const std::map<std::string, std::string> & headers);
 
 // implement tee-style pipe (spipe) for "stream replay" functionality
@@ -114,12 +118,16 @@ private:
     // if spipe is set, use this next_orig to implement tee-style pipe
     std::function<bool(std::string &)> next_orig;
     const server_http_req * req = nullptr;
+    std::string conv_id;
     // set once next_orig reports no more data, so on_complete() doesn't re-drain a finished stream
     bool next_finished = false;
 
 public:
-    void set_req(const server_http_req * req);
+    bool set_req(const server_http_req * req);
+    // use conv_id instead of the X-Conversation-Id header; an empty conv_id attaches no spipe
+    bool set_req(const server_http_req * req, const std::string & conv_id);
     bool conn_alive();
+    bool dispatch_if_live(const std::function<bool()> & submit);
     bool should_stop();
     void on_complete() override;
     void set_next(std::function<bool(std::string &)> next_fn);

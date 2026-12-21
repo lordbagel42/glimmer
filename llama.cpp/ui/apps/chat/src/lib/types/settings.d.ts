@@ -112,6 +112,7 @@ export interface SettingsChatServiceOptions {
 	enableThinking?: boolean;
 	// Reasoning effort level the chat template honors, sent as reasoning_effort
 	reasoningEffort?: ReasoningEffort;
+	persistentReasoning?: boolean;
 	// Token budget for thinking, sent as thinking_budget_tokens
 	thinkingBudgetTokens?: number;
 	tools?: OpenAIToolDefinition[];

@@ -221,6 +221,7 @@ export interface ApiModelDetails {
 }
 
 export interface ApiLlamaCppServerProps {
+	glimmer_persistent_reasoning?: boolean;
 	default_generation_settings: {
 		id: number;
 		id_task: number;
@@ -310,6 +311,7 @@ export interface ApiLlamaCppServerProps {
 }
 
 export interface ApiChatCompletionRequest {
+	glimmer_reasoning_mode?: 'persistent';
 	messages: Array<{
 		role: ChatRole;
 		content: string | ApiChatMessageContentPart[];
@@ -374,6 +376,7 @@ export interface ApiChatCompletionToolCall extends ApiChatCompletionToolCallDelt
 }
 
 export interface ApiChatCompletionStreamChunk {
+	glimmer_persistent?: { reason: string; passes: number };
 	id?: string;
 	object?: string;
 	model?: string;
