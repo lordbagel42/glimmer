@@ -1,0 +1,58 @@
+#pragma once
+
+#include "llama.h"
+
+#include <vector>
+
+struct llama_vocab;
+struct llama_grammar;
+
+// sampler chain
+
+struct llama_sampler_chain {
+    llama_sampler_chain_params params;
+
+    // has .backend_init() been called?
+    bool is_init = false;
+
+    uint32_t n_nodes = 0;
+
+    struct info {
+        bool is_backend;
+
+        llama_sampler * ptr;
+    };
+
+    std::vector<info> samplers;
+
+    // pre-allocated buffer for llama_sampler_sample to avoid repeated allocations
+    std::vector<llama_token_data> cur;
+
+    // timing
+
+    mutable int64_t t_sample_us;
+
+    mutable int32_t n_sample;
+};
+
+uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+void llama_sampler_backend_begin(llama_sampler * sampler);
+int32_t llama_sampler_get_leading_top_k(const llama_sampler * smpl);
+bool llama_sampler_batch_2d_params_equal(const struct llama_sampler * a, const struct llama_sampler * b);
+bool llama_sampler_try_batch_2d(
+        struct llama_sampler  * smpl,
+        struct ggml_context   * ctx,
+        struct ggml_cgraph    * gf,
+        struct ggml_tensor    * logits_2d,
+        struct ggml_tensor    * cands_2d,
+        struct ggml_tensor   ** out_sampled_1d,
+        struct ggml_tensor   ** out_probs_2d,
+        struct ggml_tensor   ** out_cands_2d,
+        struct ggml_tensor   ** out_logits_2d);
+
+struct llama_sampler * llama_sampler_init_dry_testing(
+        float   dry_multiplier,
+        float   dry_base,
+        int32_t dry_allowed_length,
+        int32_t dry_penalty_last_n,
+        const std::vector<std::vector<llama_token>> & seq_breakers);

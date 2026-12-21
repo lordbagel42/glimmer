@@ -1,0 +1,12 @@
+/.amp/in/
+/.amp/portals/*
+/build/
+/models
+/.kv-cache/
+/service.env*
+/server.pid
+*.log
+__pycache__/
+/thread-export.*
+/fr_order.json
+/fr_forced.json

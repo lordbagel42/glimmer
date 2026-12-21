@@ -1,0 +1,12 @@
+[Unit]
+Description=Fetch Glimmer branches and fast-forward the clean LEGION checkout
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=amp
+NoNewPrivileges=yes
+Environment=GIT_TERMINAL_PROMPT=0
+WorkingDirectory=/home/raygen/Projects/glimmer
+ExecStart=/usr/local/libexec/glimmer-sync
+TimeoutStartSec=2min

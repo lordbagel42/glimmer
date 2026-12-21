@@ -1,0 +1,22 @@
+[Unit]
+Description=Muse Glimmer 1.5 30B (256K + DFlash2 + CPU Vision) llama-server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=180
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/home/raygen/Projects/local-glimmer
+Environment=FOREGROUND=1
+Environment=WAIT_GPU=1
+Environment=PROSE_MODE=smart
+EnvironmentFile=-/home/raygen/Projects/local-glimmer/service.env
+ExecStart=/home/raygen/Projects/local-glimmer/start.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=process
+
+[Install]
+WantedBy=default.target

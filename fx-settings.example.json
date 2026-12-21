@@ -1,0 +1,34 @@
+{
+  "provider": "glimmer",
+  "auto_compact_percent": 80,
+  "providers": {
+    "glimmer": {
+      "protocol": "openai-chat-completions",
+      "base_url": "http://127.0.0.1:8001/v1",
+      "auth": { "type": "none" },
+      "fetch_models": true,
+      "timeouts": {
+        "connect_ms": 10000,
+        "first_response_ms": 300000,
+        "stall_ms": 600000
+      },
+      "model_metadata": {
+        "muse-glimmer-1.5-30b-uncensored": {
+          "context_window": 262144,
+          "max_output_tokens": 16384,
+          "supports_tool_use": true,
+          "supports_vision": true,
+          "reasoning_efforts": {
+            "low": { "reasoning_effort": "low" },
+            "medium": { "reasoning_effort": "medium" },
+            "high": { "reasoning_effort": "high" },
+            "xhigh": { "reasoning_effort": "xhigh" }
+          }
+        }
+      }
+    }
+  },
+  "models": {
+    "glimmer": "muse-glimmer-1.5-30b-uncensored"
+  }
+}
