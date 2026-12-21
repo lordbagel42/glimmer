@@ -37,6 +37,7 @@
 #include <memory>
 #include <filesystem>
 #include <random>
+#include <regex>
 #include <utility>
 #include <fstream>
 
@@ -6842,6 +6843,7 @@ using glimmer_clock = std::chrono::system_clock;
 struct glimmer_persistent_session {
     glimmer_clock::time_point started;
     glimmer_clock::time_point deadline;
+    glimmer_clock::time_point work_until{}; // the user's time budget for the work; unset until the model sets it
 };
 
 std::mutex glimmer_sessions_mu;
@@ -6916,6 +6918,61 @@ glimmer_persistent_session glimmer_session_for(const std::string & key, int64_t 
     return created;
 }
 
+// set the user's work budget, counted from the task start and capped at the hard deadline
+void glimmer_session_set_budget(const std::string & key, glimmer_persistent_session & session, int64_t seconds) {
+    session.work_until = std::min(session.deadline, session.started + std::chrono::seconds(std::max<int64_t>(0, seconds)));
+    if (key.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(glimmer_sessions_mu);
+    auto it = glimmer_sessions.find(key);
+    if (it != glimmer_sessions.end() && it->second.started == session.started) {
+        it->second.work_until = session.work_until;
+    }
+}
+
+// read a work budget such as "you have 2 hours" or "spend 30 minutes" from the task text; 0 when none
+int64_t glimmer_parse_budget(const json & messages) {
+    std::string text;
+    for (const auto & message : messages) {
+        if (message.value("role", "") != "user") {
+            continue;
+        }
+        const auto & content = message.value("content", json());
+        if (content.is_string()) {
+            text = content.get<std::string>();
+        } else if (content.is_array()) {
+            for (const auto & part : content) {
+                if (part.is_object() && part.value("type", "") == "text") {
+                    text += part.value("text", "") + "\n";
+                }
+            }
+        }
+        break;
+    }
+    static const std::regex pattern(
+        R"((?:you have|you've got|you get|spend|take|use|work for|keep (?:going|working) for|for the next|over the next|within|in the next)\s+(?:up to\s+|about\s+|around\s+)?(\d+(?:\.\d+)?|an?|one|two|three|four|five|six|eight|ten|twelve)\s*(hours?|hrs?|h|minutes?|mins?|m)\b)",
+        std::regex::icase);
+    std::smatch match;
+    if (!std::regex_search(text, match, pattern)) {
+        return 0;
+    }
+    std::string amount = match[1].str();
+    std::transform(amount.begin(), amount.end(), amount.begin(), [](unsigned char c) { return std::tolower(c); });
+    static const std::map<std::string, double> words = {{"a", 1}, {"an", 1}, {"one", 1}, {"two", 2}, {"three", 3}, {"four", 4},
+        {"five", 5}, {"six", 6}, {"eight", 8}, {"ten", 10}, {"twelve", 12}};
+    const double value = words.count(amount) ? words.at(amount) : std::stod(amount);
+    const char unit = std::tolower((unsigned char) match[2].str()[0]);
+    return (int64_t) (value * (unit == 'h' ? 3600 : 60));
+}
+
+int64_t glimmer_budget_remaining(const glimmer_persistent_session & session) {
+    if (session.work_until == glimmer_clock::time_point{}) {
+        return 0;
+    }
+    return std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::seconds>(session.work_until - glimmer_clock::now()).count());
+}
+
 std::string glimmer_time_text(glimmer_clock::time_point t) {
     const std::time_t tt = glimmer_clock::to_time_t(t);
     std::tm tm{};
@@ -6932,9 +6989,14 @@ std::string glimmer_time_text(glimmer_clock::time_point t) {
 json glimmer_clock_json(const glimmer_persistent_session & session) {
     const auto now = glimmer_clock::now();
     const auto seconds = [](auto d) { return std::chrono::duration_cast<std::chrono::seconds>(d).count(); };
-    return json{{"now", glimmer_time_text(now)}, {"started_at", glimmer_time_text(session.started)},
+    json out{{"now", glimmer_time_text(now)}, {"started_at", glimmer_time_text(session.started)},
         {"deadline", glimmer_time_text(session.deadline)}, {"elapsed_seconds", seconds(now - session.started)},
         {"remaining_seconds", std::max<int64_t>(0, seconds(session.deadline - now))}};
+    if (session.work_until != glimmer_clock::time_point{}) {
+        out["work_budget_ends"] = glimmer_time_text(session.work_until);
+        out["work_budget_remaining_seconds"] = glimmer_budget_remaining(session);
+    }
+    return out;
 }
 
 json glimmer_server_tools() {
@@ -6942,15 +7004,19 @@ json glimmer_server_tools() {
         json{{"type", "function"}, {"function", {{"name", "glimmer_time"},
             {"description", "Read the clock: the current time, when this task started, the elapsed and remaining seconds, and the hard deadline."},
             {"parameters", {{"type", "object"}, {"properties", json::object()}}}}}},
+        json{{"type", "function"}, {"function", {{"name", "glimmer_set_budget"},
+            {"description", "Record how long the user wants you to work on this task, such as 'you have 2 hours' -> 7200. Count it from the task start. glimmer_done is refused until this budget is used up, so spend it improving and checking the result."},
+            {"parameters", {{"type", "object"}, {"properties", {{"seconds", {{"type", "integer"}, {"description", "The work time the user gave, in seconds."}}}}},
+                {"required", json::array({"seconds"})}}}}}},
         json{{"type", "function"}, {"function", {{"name", "glimmer_done"},
-            {"description", "Finish this task and give the user your final answer. Call it only when the request is complete, or when the time limit the user gave has passed."},
+            {"description", "Finish this task and give the user your final answer. Call it only when the request is complete and any work budget is used up, or when a stop condition the user gave is met."},
             {"parameters", {{"type", "object"}, {"properties", {{"answer", {{"type", "string"}, {"description", "The final answer for the user."}}}}},
                 {"required", json::array({"answer"})}}}}}},
     });
 }
 
 bool glimmer_is_server_tool(const std::string & name) {
-    return name == "glimmer_time" || name == "glimmer_done";
+    return name == "glimmer_time" || name == "glimmer_set_budget" || name == "glimmer_done";
 }
 
 struct glimmer_persistent_turn {
@@ -6966,6 +7032,7 @@ struct glimmer_persistent_turn {
     json messages;  // client messages plus this request's server-side passes
     json tools;     // client tools plus the server tools
     glimmer_persistent_session session;
+    std::string session_key;
     std::string id;
     std::string model;
     int64_t created = 0;
@@ -7073,7 +7140,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
             fresh_task = false;
         }
     }
-    turn->session = glimmer_session_for(glimmer_session_key(req, body["messages"]), seconds, fresh_task);
+    turn->session_key = glimmer_session_key(req, body["messages"]);
+    turn->session = glimmer_session_for(turn->session_key, seconds, fresh_task);
+    if (fresh_task && turn->session.work_until == glimmer_clock::time_point{}) {
+        if (const int64_t budget = glimmer_parse_budget(body["messages"]); budget > 0) {
+            glimmer_session_set_budget(turn->session_key, turn->session, budget);
+        }
+    }
     turn->pass_tokens = pass_tokens == -1 ? GLIMMER_PERSISTENT_PASS_TOKENS : pass_tokens;
     turn->stream = stream;
     turn->include_usage = body.contains("stream_options") && body["stream_options"].is_object() &&
@@ -7096,10 +7169,15 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
     turn->messages = body["messages"];
     turn->messages.push_back({{"role", "user"}, {"content",
         "[Glimmer Persistent mode] Keep working on the task above until it is complete, or until any time limit the user gave has passed. "
-        "You have two extra tools. glimmer_time reads the clock: the current time, the elapsed time and the remaining time. "
-        "glimmer_done ends the task with your final answer; check your work against the request before you call it. "
+        "You have three extra tools. glimmer_time reads the clock: the current time, the elapsed time and the remaining time. "
+        "When the user gives you an amount of time to work (\"you have 2 hours\", \"spend 30 minutes\"), that is your working time, "
+        "not a property of the result: call glimmer_set_budget with it before you do anything else, then use all of that time to improve, test and check the result. "
+        "glimmer_done ends the task with your final answer; the server refuses it while work budget remains. "
         "The time is " + clock["now"].get<std::string>() + ". The task started at " + clock["started_at"].get<std::string>() +
-        ". The hard deadline is " + clock["deadline"].get<std::string>() + "."}});
+        ". The hard deadline is " + clock["deadline"].get<std::string>() + "." +
+        (clock.contains("work_budget_ends") ? " The work budget ends at " + clock["work_budget_ends"].get<std::string>() +
+            " (" + std::to_string(clock["work_budget_remaining_seconds"].get<int64_t>() / 60) + " minutes remain)." :
+            " No work budget is set.")}});
     turn->id = gen_chatcmplid();
     turn->model = meta->model_name;
     turn->created = std::chrono::duration_cast<std::chrono::seconds>(glimmer_clock::now().time_since_epoch()).count();
@@ -7290,11 +7368,28 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                 }
                 turn->messages.push_back({{"role", "assistant"}, {"content", text}, {"tool_calls", calls}});
                 for (const auto & call : server_calls) {
+                    json args = json::object();
+                    try {
+                        args = json::parse(call.arguments);
+                    } catch (const std::exception &) {
+                    }
+                    if (call.name == "glimmer_set_budget") {
+                        glimmer_session_set_budget(turn->session_key, turn->session, args.is_object() ? args.value("seconds", int64_t(0)) : 0);
+                        turn->messages.push_back({{"role", "tool"}, {"tool_call_id", call.id}, {"content", glimmer_clock_json(turn->session).dump()}});
+                        continue;
+                    }
+                    const int64_t budget_left = glimmer_budget_remaining(turn->session);
+                    if (call.name == "glimmer_done" && budget_left > 60) {
+                        turn->messages.push_back({{"role", "tool"}, {"tool_call_id", call.id}, {"content",
+                            "Refused: " + std::to_string(budget_left / 60) + " minutes of the user's work budget remain. "
+                            "Do not stop. Use the time to make the result better: test it, fix problems, add depth, polish it, and check it against the request. "
+                            "Call glimmer_done after " + glimmer_time_text(turn->session.work_until) + "."}});
+                        continue;
+                    }
                     if (call.name == "glimmer_done") {
                         common_chat_msg answer;
-                        try {
-                            answer.content = json::parse(call.arguments).value("answer", "");
-                        } catch (const std::exception &) {
+                        if (args.is_object() && args.contains("answer") && args["answer"].is_string()) {
+                            answer.content = args["answer"].get<std::string>();
                         }
                         if (answer.content.empty()) {
                             answer.content = text;
@@ -7315,6 +7410,19 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                     return true;
                 }
                 return terminate("no_answer", "length");
+            }
+            if (const int64_t budget_left = glimmer_budget_remaining(turn->session); budget_left > 60) {
+                // a plain answer does not end the task while work budget remains
+                turn->messages.push_back({{"role", "assistant"}, {"content", text}});
+                turn->messages.push_back({{"role", "user"}, {"content",
+                    "[Glimmer Persistent mode] " + std::to_string(budget_left / 60) + " minutes of the user's work budget remain. "
+                    "Do not stop. Use your tools to improve, test and check the result, then call glimmer_done after " +
+                    glimmer_time_text(turn->session.work_until) + "."}});
+                progress(text);
+                if (out.empty() && turn->stream) {
+                    out = ": glimmer persistent budget\n\n";
+                }
+                return true;
             }
             if (!turn->checked) {
                 // a plain answer gets one check pass; a second plain answer ends the task
