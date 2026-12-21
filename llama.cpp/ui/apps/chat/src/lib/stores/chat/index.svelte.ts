@@ -1203,15 +1203,12 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 
 				if (resolvedModel) uiUpdate.model = resolvedModel;
 
-				// touch the active ui array and node pointer only when this conversation
-				// is displayed; otherwise persist the node move straight to the db so a
-				// foreign conv's currNode stays untouched
+				// touch the active ui array only when this conversation is displayed
 				if (conversationsStore.activeConversation?.id === convId) {
 					conversationsStore.updateMessageAtIndex(idx, uiUpdate);
-					await conversationsStore.updateCurrentNode(currentMessageId);
-				} else {
-					await DatabaseService.updateCurrentNode(convId, currentMessageId);
 				}
+
+				await conversationsStore.settleCurrentNode(convId, currentMessageId);
 			},
 			onChunk: (chunk: string) => {
 				streamedContent += chunk;
@@ -1434,7 +1431,7 @@ class ChatStore implements ChatStreamHost, ChatFlowsHost {
 					if (resolvedModel) uiUpdate.model = resolvedModel;
 
 					conversationsStore.updateMessageAtIndex(idx, uiUpdate);
-					await conversationsStore.updateCurrentNode(currentMessageId);
+					await conversationsStore.settleCurrentNode(convId, currentMessageId);
 					cleanupStreamingState();
 
 					// Pre-encode conversation in KV cache for faster next turn

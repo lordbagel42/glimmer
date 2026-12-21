@@ -780,6 +780,19 @@ class ConversationsStore implements ConversationsPreferencesHost {
 	}
 
 	/**
+	 * Syncs the displayed node pointer when a reply in conversationId finishes. Creating the
+	 * reply already stored it as currNode; a later branch switch or another open
+	 * conversation keeps its own selection.
+	 */
+	async settleCurrentNode(conversationId: string, nodeId: string): Promise<void> {
+		const stored = await DatabaseService.getConversation(conversationId);
+
+		if (stored?.currNode !== nodeId) return;
+
+		if (this.activeConversation?.id === conversationId) this.activeConversation.currNode = nodeId;
+	}
+
+	/**
 	 * Removes messages from active messages starting at an index
 	 */
 	sliceActiveMessages(startIndex: number): void {

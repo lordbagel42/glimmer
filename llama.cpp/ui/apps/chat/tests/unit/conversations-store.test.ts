@@ -113,3 +113,34 @@ describe('active conversation identity', () => {
 		expect(conversationsStore.activeConversation?.lastModified).toBeGreaterThan(1000);
 	});
 });
+
+describe('settleCurrentNode after a reply finishes', () => {
+	it('leaves another open conversation on its own node', async () => {
+		await loadActive(makeConversation({ currNode: 'b-leaf', id: 'conv-2' }), []);
+		getConversationMock.mockResolvedValue(makeConversation({ currNode: 'a-reply', id: 'conv-1' }));
+
+		await conversationsStore.settleCurrentNode('conv-1', 'a-reply');
+
+		expect(conversationsStore.activeConversation?.currNode).toBe('b-leaf');
+		expect(updateCurrentNodeMock).not.toHaveBeenCalled();
+	});
+
+	it('keeps a branch the user selected while the reply streamed', async () => {
+		await loadActive(makeConversation({ currNode: 'sibling' }), []);
+		getConversationMock.mockResolvedValue(makeConversation({ currNode: 'sibling' }));
+
+		await conversationsStore.settleCurrentNode('conv-1', 'reply');
+
+		expect(conversationsStore.activeConversation?.currNode).toBe('sibling');
+		expect(updateCurrentNodeMock).not.toHaveBeenCalled();
+	});
+
+	it('shows the finished reply when its conversation still selects it', async () => {
+		await loadActive(makeConversation({ currNode: 'user-msg' }), []);
+		getConversationMock.mockResolvedValue(makeConversation({ currNode: 'reply' }));
+
+		await conversationsStore.settleCurrentNode('conv-1', 'reply');
+
+		expect(conversationsStore.activeConversation?.currNode).toBe('reply');
+	});
+});
