@@ -79,7 +79,9 @@ struct server_prompt_data {
 struct server_prompt_cache_state {
     server_prompt prompt;
     server_prompt_data data;
-    bool reusable = false; // shared system/tools prefix snapshot: cloned on load instead of erased
+    bool reusable = false; // cloned on load instead of erased (may be inferred on a disk hit)
+    // Explicitly tagged at system+tools snapshot creation, not inferred from an ordinary cache hit.
+    bool explicit_system_prefix = false;
 
     size_t size() const {
         size_t res = data.size();
@@ -98,6 +100,7 @@ struct server_prompt_cache_state {
 
 struct server_prompt_cache_disk_entry {
     std::string name;
+    bool explicit_system_prefix = false;
 
     size_t size = 0; // in bytes
     std::filesystem::file_time_type t_used;
@@ -124,7 +127,7 @@ struct server_prompt_cache_disk {
     // the lora config at startup, the disk only holds the states made with it
     std::vector<common_adapter_lora_info> lora;
 
-    // removes the saved prompts that are a prefix of this one, then the oldest files if over the limit
+    // prunes redundant ordinary prefixes, then any oldest entries (system prefixes included) above the limit
     bool save(const server_prompt_cache_state & state);
 
     // loads the saved prompt that shares the longest prefix with the tokens
@@ -154,6 +157,7 @@ private:
 
     std::filesystem::path dir;
     std::string compat;
+    std::string prefix_compat; // separate file namespace; same v2 header, global quota still applies
     size_t limit_size;
     bool has_mtmd;
 

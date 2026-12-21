@@ -168,8 +168,19 @@ static server_cache_disk_header read_header(std::ifstream & in, const std::strin
     return header;
 }
 
+// Keep the v2 filename grammar and isolate explicit snapshots from older readers.
+static std::string system_prefix_compat(const std::string & compat) {
+    const std::string domain = "glimmer-system-prefix-v1/" + compat;
+    std::string id = hash_sha256_hex(domain.data(), domain.size()).substr(0, 16);
+    if (id == compat) { // never let this writer confuse its own two classes
+        id.front() = id.front() == '0' ? '1' : '0';
+    }
+    return id;
+}
+
 server_prompt_cache_disk::server_prompt_cache_disk(const std::string & dir, const std::string & compat, size_t limit_size, bool has_mtmd)
-        : dir(dir), compat(compat), limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
+        : dir(dir), compat(compat), prefix_compat(system_prefix_compat(compat)),
+          limit_size(limit_size), has_mtmd(has_mtmd), lock_path((this->dir / ".lock").string()) {
     common_file_lock lock(lock_path);
     if (!lock.acquire()) {
         return;
@@ -216,7 +227,8 @@ void server_prompt_cache_disk::refresh() {
         entry.size   = size_file;
         entry.t_used = file.last_write_time(ec);
 
-        if (string_starts_with(name, compat + "-")) {
+        entry.explicit_system_prefix = string_starts_with(name, prefix_compat + "-");
+        if (entry.explicit_system_prefix || string_starts_with(name, compat + "-")) {
             const auto it = std::find_if(known.begin(), known.end(), [&entry](const auto & cur) {
                 return cur.name == entry.name && cur.size == entry.size;
             });
@@ -228,7 +240,7 @@ void server_prompt_cache_disk::refresh() {
             } else {
                 try {
                     std::ifstream in(file.path(), std::ios::binary);
-                    read_header(in, compat, has_mtmd, entry);
+                    read_header(in, entry.explicit_system_prefix ? prefix_compat : compat, has_mtmd, entry);
                 } catch (const std::ios_base::failure & e) {
                     SRV_WRN("skipping '%s': %s\n", name.c_str(), e.what());
                 } catch (const std::bad_alloc & e) {
@@ -332,7 +344,10 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     }
 
     const auto checkpoints = select_checkpoints(state.prompt);
-    const std::string name = make_name(compat, tokens.get_hash());
+    const auto hash = tokens.get_hash();
+    const std::string plain_name = make_name(compat, hash);
+    const std::string prefix_name = make_name(prefix_compat, hash);
+    const std::string & name = state.explicit_system_prefix ? prefix_name : plain_name;
 
     std::vector<char> tokens_data;
     try {
@@ -368,11 +383,28 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
     }
     refresh();
 
-    for (auto it = entries.begin(); it != entries.end(); ++it) {
-        if (it->name == name) {
-            SRV_TRC(" - prompt is already on disk, '%s'\n", name.c_str());
-            touch(it);
-            return true;
+    const auto designated = std::find_if(entries.begin(), entries.end(), [&](const auto & entry) {
+        return entry.name == prefix_name && !entry.tokens.empty();
+    });
+    if (designated != entries.end()) {
+        // A concurrent older writer can leave a plain file with the very same tokens.
+        // The designated header was validated, so keep its payload, remove the duplicate.
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (it->name == plain_name) {
+                it = remove(it);
+            } else {
+                ++it;
+            }
+        }
+        touch(designated);
+        return true;
+    }
+    if (!state.explicit_system_prefix) {
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            if (it->name == plain_name) {
+                touch(it);
+                return true;
+            }
         }
     }
 
@@ -423,6 +455,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
 
     server_prompt_cache_disk_entry entry;
     entry.name   = name;
+    entry.explicit_system_prefix = state.explicit_system_prefix;
     entry.size   = size_file;
     entry.t_used = fs::last_write_time(path, ec);
 
@@ -433,7 +466,11 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
 
     for (auto it = entries.begin(); it != entries.end();) {
         const size_t n_cur = it->tokens.size();
-        if (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur) {
+        // Designated system prefixes survive extending a conversation, not quota eviction.
+        // Promote same-token ordinary data only AFTER a designated file is successfully written.
+        const bool promoted = state.explicit_system_prefix && it->name == plain_name;
+        if (!it->explicit_system_prefix && (promoted ||
+                (0 < n_cur && n_cur < tokens.size() && tokens.get_common_prefix(it->tokens) == n_cur))) {
             SRV_TRC(" - removing obsolete prompt with length %zu from disk, '%s'\n", n_cur, it->name.c_str());
             it = remove(it);
         } else {
@@ -528,9 +565,11 @@ bool server_prompt_cache_disk::read(entry_list::iterator it, server_prompt_cache
         server_prompt_cache_disk_entry cur;
         cur.name = it->name;
         cur.size = it->size;
-        const auto header = read_header(in, compat, has_mtmd, cur);
+        const auto header = read_header(in, it->explicit_system_prefix ? prefix_compat : compat, has_mtmd, cur);
 
         res.prompt.tokens = std::move(cur.tokens);
+        res.explicit_system_prefix = it->explicit_system_prefix;
+        res.reusable = res.explicit_system_prefix;
 
         res.data.main.resize(header.size_main);
         res.data.drft.resize(header.size_drft);

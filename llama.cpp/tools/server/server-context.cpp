@@ -5249,6 +5249,7 @@ private:
                                 const size_t n_dft = ctx_dft ? llama_state_seq_get_data_ext(ctx_dft, cur->data.drft.data(), sz_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
                                 if (n_tgt == sz_tgt && n_dft == sz_dft) {
                                     cur->reusable = true;
+                                    cur->explicit_system_prefix = true;
                                     prompt_cache->save_to_disk(*cur);
                                     prompt_cache->update();
                                     SLT_INF(slot, "saved reusable system prefix to prompt cache (%d tokens, %.2f MiB, %.1f ms)\n",
