@@ -371,47 +371,6 @@ static __device__ __forceinline__ void dequantize_V_f8_e4m3(const void * GGML_CU
 }
 
 template <typename T, int ne>
-static __device__ __forceinline__ void dequantize_V_q4_1(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
-    const block_q4_1 * x = (const block_q4_1 *) vx;
-
-    const int64_t ib    =  i0          /  QK4_1;
-    const int     iqs   =  i0          % (QK4_1/2);
-    const int     shift = (i0 % QK4_1) / (QK4_1/2);
-
-    int q;
-    static_assert(ne == 2 || ne == 4, "bad ne");
-    ggml_cuda_memcpy_1<ne>(&q, x[ib].qs + iqs);
-    q >>= 4*shift;
-    q &= 0x0F0F0F0F;
-
-    const int8_t * q8 = (const int8_t *) &q;
-
-    if constexpr (std::is_same_v<T, half>) {
-#ifdef FP16_AVAILABLE
-        const half2 dm = x[ib].dm;
-        const half2 d  = __half2half2( __low2half(dm));
-        const half2 m  = __half2half2(__high2half(dm));
-
-#pragma unroll
-        for (int l0 = 0; l0 < ne; l0 += 2) {
-            ((half2 *) dst)[l0/2] = d * make_half2(q8[l0 + 0], q8[l0 + 1]) + m;
-        }
-#else
-        NO_DEVICE_CODE;
-#endif // FP16_AVAILABLE
-    } else if constexpr (std::is_same_v<T, float>) {
-        const float2 dm = __half22float2(x[ib].dm);
-
-#pragma unroll
-        for (int l = 0; l < ne; ++l) {
-            ((float *) dst)[l] = dm.x * q8[l] + dm.y;
-        }
-    } else {
-        static_assert(std::is_same_v<T, void>, "bad type");
-    }
-}
-
-template <typename T, int ne>
 static __device__ __forceinline__ void dequantize_V_q5_0(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
     const block_q5_0 * x = (const block_q5_0 *) vx;
 
