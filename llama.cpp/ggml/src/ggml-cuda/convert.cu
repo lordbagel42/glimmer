@@ -125,10 +125,20 @@ static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t
     }
 }
 
-template<typename dst_t>
-static __global__ void dequantize_block_q4_1(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+// has_rows: block x converts 256 values of row rows[x], or of row 0 for the last x, block y selects the part of the row
+template <typename dst_t, bool has_rows = false>
+static __global__ void dequantize_block_q4_1(const void * __restrict__ vx,
+                                             dst_t * __restrict__ yy,
+                                             int nb32,
+                                             const int32_t * __restrict__ rows = nullptr,
+                                             const int64_t n_rows              = 0,
+                                             const int     nparts              = 1) {
+    const int64_t i01 = has_rows && blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+    if (i01 < 0) {
+        return;  // padding
+    }
 
-    const int64_t i = blockIdx.x;
+    const int64_t i = has_rows ? i01 * nparts + blockIdx.y : blockIdx.x;
 
     // assume 32 threads
     const int64_t tid = threadIdx.x;
@@ -336,6 +346,23 @@ static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k
     const int nb32 = k / 32;
     const int nb = (k + 255) / 256;
     dequantize_block_q4_1<<<nb, 32, 0, stream>>>(vx, y, nb32);
+}
+
+// see dequantize_block_q8_0_f16_rows_cuda
+static void dequantize_block_q4_1_f16_rows_cuda(const void *    vx,
+                                                half *          y,
+                                                const int64_t   ne00,
+                                                const int64_t   ne01,
+                                                const int32_t * rows,
+                                                const int64_t   n_rows,
+                                                cudaStream_t    stream) {
+    const int64_t nparts = ne00 / 256;
+    if (ne00 % 256 != 0 || n_rows + 1 >= ne01 || nparts > 65535) {
+        dequantize_row_q4_1_cuda(vx, y, ne00 * ne01, stream);
+        return;
+    }
+    const dim3 num_blocks(n_rows + 1, nparts, 1);
+    dequantize_block_q4_1<half, true><<<num_blocks, 32, 0, stream>>>(vx, y, ne00 * ne01 / 32, rows, n_rows, nparts);
 }
 
 template<typename dst_t>
@@ -725,6 +752,9 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
+    }
+    if (type == GGML_TYPE_Q4_1) {
+        return dequantize_block_q4_1_f16_rows_cuda;
     }
     return nullptr;
 }
