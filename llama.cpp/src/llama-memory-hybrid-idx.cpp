@@ -432,7 +432,8 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
                 }
                 sq.j_next = sq.pools.empty() ? 0 : sq.pools.back() + kpool;
             }
-            auto it = stale == POS_CLEAN ? sp.upper_bound(sq.cells.back()) : sp.lower_bound(std::make_pair(stale, uint32_t(0)));
+            auto it = stale == POS_CLEAN ? std::upper_bound(sp.begin(), sp.end(), sq.cells.back()) :
+                                           std::lower_bound(sp.begin(), sp.end(), std::make_pair(stale, uint32_t(0)));
             for (; it != sp.end(); ++it) {
                 sq.cells.push_back(*it);
             }

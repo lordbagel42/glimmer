@@ -1,7 +1,9 @@
 #include "llama-kv-cache.h"
+#include "llama-kv-cells.h"
 #include "llama-model.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -48,6 +50,33 @@ int main() {
              2,  4,  5, 70, 71,
         };
         GGML_ASSERT(rows == expected);
+
+        // branches that share the cells of a prompt: each cell takes one row
+        cells.seq_rm(1, 0, INT32_MAX);
+        cells.seq_cp(0, 1, 0, INT32_MAX);
+        cells.seq_cp(0, 2, 11, INT32_MAX);
+        add(6, 13, 1);
+        llama_kv_rows_slice branches;
+        branches.seq_ids = { 0, 1, 2 };
+        branches.p_min   = -1;
+        GGML_ASSERT(cells.get_seq_cells_count(branches) == 4);
+        branches.p_min = 12;
+        GGML_ASSERT(cells.get_seq_cells_count(branches) == 2);
+        GGML_ASSERT(cells.seq_pos_min(2) == 11 && cells.seq_pos_max(1) == 13);
+
+        // the prompt keeps its cells when the branches go away
+        GGML_ASSERT(cells.seq_rm(1, 0, INT32_MAX) == 6);
+        GGML_ASSERT(cells.seq_rm(2, 0, INT32_MAX) == cells.size());
+        GGML_ASSERT(cells.get_used() == 3 && cells.seq_pos_max(0) == 12);
+
+        // a restored state can add the positions out of order
+        add(80, 21, 3);
+        add(81, 20, 3);
+        rows.assign(2, -1);
+        branches.seq_ids = { 3 };
+        branches.p_min   = -1;
+        cells.get_seq_cells({ branches }, rows.data(), 2);
+        GGML_ASSERT(rows == std::vector<int32_t>({ 81, 80 }));
     }
 
     llama_backend_init();

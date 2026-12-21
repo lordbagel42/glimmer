@@ -521,15 +521,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
             p1 = std::numeric_limits<llama_pos>::max();
         }
 
-        for (uint32_t i = 0; i < cells.size(); ++i) {
-            if (!cells.pos_in(i, p0, p1)) {
-                continue;
-            }
-
-            if (cells.seq_has(i, seq_id_src)) {
-                cells.seq_add(i, seq_id_dst);
-            }
-        }
+        cells.seq_cp(seq_id_src, seq_id_dst, p0, p1);
 
         return;
     }
@@ -1408,13 +1400,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     const auto slices = get_kv_rows_slices(ubatch, n_slices, n_swa, swa_type);
 
     for (uint32_t s = 0; s < n_slices; ++s) {
-        // a cell shared by several sequences of the slice is counted once per sequence, an upper bound is enough
-        uint32_t n = 0;
-        for (const llama_seq_id seq_id : slices[s].seq_ids) {
-            n += slices[s].p_min < 0 ? cells.seq_n_cells(seq_id) : cells.seq_n_cells(seq_id, slices[s].p_min);
-        }
-
-        n_max = std::max(n_max, std::min(n, cells.used_max_p1()));
+        n_max = std::max(n_max, cells.get_seq_cells_count(slices[s]));
     }
 
     // pad like n_kv so that the graph can be reused
