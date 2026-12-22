@@ -4026,6 +4026,18 @@ ggml_tensor * llm_graph_context::build_attn(
     return build_attn_iswa_impl(*this, inp, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, kv_rows, sinks, v_mla, kq_scale, il, kq_b, nullptr);
 }
 
+ggml_tensor * llm_graph_context::build_attn_rows(
+        llm_graph_input_attn_kv_iswa * inp,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * kq_mask,
+        ggml_tensor * kv_rows,
+            float     kq_scale,
+            int       il) const {
+    return build_attn_iswa_impl(*this, inp, nullptr, nullptr, q_cur, k_cur, v_cur, kq_mask, kv_rows, nullptr, nullptr, kq_scale, il);
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_k_iswa * inp,
         ggml_tensor * wo,

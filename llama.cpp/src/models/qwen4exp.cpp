@@ -979,7 +979,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 // the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
 // internal op "ggml_internal_top_k_rows", see ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp
 //
-// top_k, score, blocks, extra: as in ggml_top_k_mask
+// top_k, score, blocks, extra: as in ggml_top_k_mask, extra is optional
 // type I32: [n_res, ceil(ne1/n_group), ne2, ne3] the cells of the picks that are live in any row of the group, in pick
 //           order, then the extra cells of each row of the group, then padding. dead picks, cells out of [0, n_kv)
 //           and the padding are -1
@@ -987,7 +987,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 //           is a cell of a live pick of the row or one of its own extra cells, else -inf. the rows past ne1 that
 //           complete the last group are -inf
 // a cell that is listed twice is attended twice, the picks and the extra cells of a row must not overlap
-static ggml_tensor * qsa_top_k_rows(
+ggml_tensor * qsa_top_k_rows(
         ggml_context * ctx,
          ggml_tensor * top_k,
          ggml_tensor * score,
@@ -999,20 +999,21 @@ static ggml_tensor * qsa_top_k_rows(
            ggml_type   type) {
     GGML_ASSERT(type == GGML_TYPE_I32 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
     GGML_ASSERT(top_k->type == GGML_TYPE_I32 && score->type == GGML_TYPE_F32);
-    GGML_ASSERT(blocks->type == GGML_TYPE_I32 && extra->type == GGML_TYPE_I32);
+    GGML_ASSERT(blocks->type == GGML_TYPE_I32);
     GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
-    GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
+    GGML_ASSERT(!extra || (extra->type == GGML_TYPE_I32 &&
+                extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]));
     GGML_ASSERT(blocks->ne[1] == score->ne[0] && blocks->ne[2] == 1 && blocks->ne[3] == 1);
     GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
     // a group marks its rows in the bits of one 32-bit word per pick
     GGML_ASSERT(n_group >= 1 && n_group <= 32);
-    GGML_ASSERT(n_res >= std::min(blocks->ne[1], n_group*top_k->ne[0])*blocks->ne[0] + n_group*extra->ne[0]);
+    GGML_ASSERT(n_res >= std::min(blocks->ne[1], n_group*top_k->ne[0])*blocks->ne[0] + (extra ? n_group*extra->ne[0] : 0));
 
     const int64_t n_grp1 = (top_k->ne[1] + n_group - 1)/n_group;
     const int64_t ne1    = type == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
 
     ggml_tensor * args[] = { top_k, score, blocks, extra };
-    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, 4,
+    ggml_tensor * res = ggml_custom_4d(ctx, type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, extra ? 4 : 3,
             nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
     const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
     memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));

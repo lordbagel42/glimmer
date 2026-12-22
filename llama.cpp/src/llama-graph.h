@@ -1498,6 +1498,17 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
+    // attend to the given cells (see ggml_flash_attn_ext_rows) instead of all cells of the sequence, q_cur has the tokens of all lists
+    ggml_tensor * build_attn_rows(
+            llm_graph_input_attn_kv_iswa * inp,
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
+            ggml_tensor * kq_mask, // [n_kv, n_tokens/n_lists, 1, n_lists]
+            ggml_tensor * kv_rows, // [n_kv, n_lists]
+                  float   kq_scale,
+                    int   il) const;
+
     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
 
     // note: if k_cur is not provided, it will not be stored in the memory

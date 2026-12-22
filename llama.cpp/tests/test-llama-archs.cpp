@@ -643,6 +643,16 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,     true);
     }
 
+    if (arch == LLM_ARCH_MUSE_GLIMMER) {
+        // QSA on the global layers, the inverse of the swa pattern
+        std::vector<uint32_t> ratios;
+        ratios.reserve(n_layer);
+        for (uint32_t il = 0; il < n_layer; il++) {
+            ratios.push_back(il % 2 ? 0 : 4);
+        }
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS, ratios);
+    }
+
     if (arch == LLM_ARCH_BIENENELFE1 || arch == LLM_ARCH_LIMITE) {
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, false);
     }

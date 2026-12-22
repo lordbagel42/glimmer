@@ -1247,13 +1247,41 @@ struct llama_model_muse_spark : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// the cells of the live top-k pools as lists for ggml_flash_attn_ext_rows, or the masks of the lists (see qwen4exp.cpp)
+ggml_tensor * qsa_top_k_rows(
+        ggml_context * ctx,
+         ggml_tensor * top_k,
+         ggml_tensor * score,
+         ggml_tensor * blocks,
+         ggml_tensor * extra,
+             int64_t   n_kv,
+             int64_t   n_res,
+             int64_t   n_group,
+           ggml_type   type);
+
 struct llama_model_muse_glimmer : public llama_model_base {
     llama_model_muse_glimmer(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
+    class llm_graph_input_qsa;
+
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
+
+        // null if the attention is dense
+        llm_graph_input_qsa * build_inp_qsa();
+
+        // SDPA over the cells that the indexer selects, cur is the normed layer input
+        ggml_tensor * build_attn_qsa(
+                llm_graph_input_attn_kv_iswa * inp_attn,
+                llm_graph_input_qsa *          inp,
+                ggml_tensor *                  cur,
+                ggml_tensor *                  q_cur,
+                ggml_tensor *                  k_cur,
+                ggml_tensor *                  v_cur,
+                float                          kq_scale,
+                int                            il);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
