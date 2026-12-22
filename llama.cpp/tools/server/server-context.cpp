@@ -6915,20 +6915,60 @@ std::string glimmer_header(const std::map<std::string, std::string> & headers, c
     return "";
 }
 
-// one task keeps one clock across the client's tool round trips
-std::string glimmer_session_key(const server_http_req & req, const json & messages) {
+// user messages of the current task, newest first: the task message, any steering and a client's compaction summary
+std::vector<const json *> glimmer_task_messages(const json & messages) {
+    std::vector<const json *> out;
+    for (size_t i = messages.size(); i-- > 0;) {
+        const auto & message = messages[i];
+        const std::string role = message.value("role", "");
+        if (role == "user") {
+            out.push_back(&message);
+        } else if (role == "assistant" && (!message.contains("tool_calls") || message["tool_calls"].empty())) {
+            break;
+        }
+    }
+    return out;
+}
+
+// one task keeps one clock across the client's tool round trips; without a session header, any user message
+// of the task finds the clock, because a client that compacts its history changes the first message
+std::string glimmer_session_key(const server_http_req & req, const std::vector<const json *> & task, bool fresh_task) {
     for (const char * name : {"x-agent-run-id", "x-session-id", "x-session-affinity"}) {
         const auto value = glimmer_header(req.headers, name);
         if (!value.empty()) {
             return std::string("h:") + value;
         }
     }
-    for (const auto & message : messages) {
-        if (message.value("role", "") == "user") {
-            return "m:" + std::to_string(std::hash<std::string>{}(message.value("content", json()).dump()));
+    const auto key = [](const json & message) {
+        return "m:" + std::to_string(std::hash<std::string>{}(message.value("content", json()).dump()));
+    };
+    if (!fresh_task) {
+        std::lock_guard<std::mutex> lock(glimmer_sessions_mu);
+        for (const auto * message : task) {
+            if (glimmer_sessions.count(key(*message))) {
+                return key(*message);
+            }
         }
     }
-    return "";
+    return task.empty() ? "" : key(*task.front());
+}
+
+// a user message starts a new task, unless it arrives in the middle of the client's tool loop
+bool glimmer_is_new_task(const json & messages) {
+    if (messages.back().value("role", "") != "user") {
+        return false;
+    }
+    for (size_t i = messages.size(); i-- > 0;) {
+        const auto & message = messages[i];
+        const std::string role = message.value("role", "");
+        if (role == "tool") {
+            return false;
+        }
+        if (role == "assistant") {
+            return !message.contains("tool_calls") || message["tool_calls"].empty();
+        }
+    }
+    return true;
 }
 
 glimmer_persistent_session glimmer_session_for(const std::string & key, int64_t seconds, bool fresh_task) {
@@ -6971,24 +7011,18 @@ void glimmer_session_set_budget(const std::string & key, glimmer_persistent_sess
     }
 }
 
-// read a work budget such as "you have 2 hours" or "spend 30 minutes" from the task text; 0 when none
-int64_t glimmer_parse_budget(const json & messages) {
+// read a work budget such as "you have 2 hours" or "spend 30 minutes" from a user message; 0 when none
+int64_t glimmer_parse_budget(const json & message) {
     std::string text;
-    for (const auto & message : messages) {
-        if (message.value("role", "") != "user") {
-            continue;
-        }
-        const auto & content = message.value("content", json());
-        if (content.is_string()) {
-            text = content.get<std::string>();
-        } else if (content.is_array()) {
-            for (const auto & part : content) {
-                if (part.is_object() && part.value("type", "") == "text") {
-                    text += part.value("text", "") + "\n";
-                }
+    const json content = message.value("content", json());
+    if (content.is_string()) {
+        text = content.get<std::string>();
+    } else if (content.is_array()) {
+        for (const auto & part : content) {
+            if (part.is_object() && part.value("type", "") == "text") {
+                text += part.value("text", "") + "\n";
             }
         }
-        break;
     }
     static const std::regex pattern(
         R"((?:you have|you've got|you get|spend|take|use|work for|keep (?:going|working) for|for the next|over the next|within|in the next)\s+(?:up to\s+|about\s+|around\s+)?(\d+(?:\.\d+)?|an?|one|two|three|four|five|six|eight|ten|twelve)\s*(hours?|hrs?|h|minutes?|mins?|m)\b)",
@@ -7004,6 +7038,26 @@ int64_t glimmer_parse_budget(const json & messages) {
     const double value = words.count(amount) ? words.at(amount) : std::stod(amount);
     const char unit = std::tolower((unsigned char) match[2].str()[0]);
     return (int64_t) (value * (unit == 'h' ? 3600 : 60));
+}
+
+// find the budget again when a running task has no stored clock, such as after a server restart
+int64_t glimmer_recover_budget(const std::string & key, const std::vector<const json *> & task) {
+    {
+        std::lock_guard<std::mutex> lock(glimmer_sessions_mu);
+        if (glimmer_sessions.count(key)) {
+            return 0;
+        }
+    }
+    for (const auto * message : task) {
+        // a compaction summary can quote the budget of an older task
+        if (message->value("content", json()).dump().find("<compacted_conversation>") != std::string::npos) {
+            continue;
+        }
+        if (const int64_t budget = glimmer_parse_budget(*message); budget > 0) {
+            return budget;
+        }
+    }
+    return 0;
 }
 
 int64_t glimmer_budget_remaining(const glimmer_persistent_session & session) {
@@ -7109,6 +7163,7 @@ struct glimmer_persistent_turn {
         auto out = glimmer_clock_json(session);
         out["reason"] = reason;
         out["passes"] = pass;
+        out["total_prompt_tokens"] = total_input_tokens;
         return out;
     }
 
@@ -7163,7 +7218,6 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
     const std::string last_role = last.is_object() ? last.value("role", "") : "";
     if (last_role != "user" && last_role != "tool") {
         fail("Persistent mode expects a last user or tool message");
-        out["total_prompt_tokens"] = total_input_tokens;
         return res;
     }
     const int pass_tokens = body.value("max_completion_tokens", body.value("max_tokens", GLIMMER_PERSISTENT_PASS_TOKENS));
@@ -7180,18 +7234,16 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
         fail("All Persistent turns are busy; try later", ERROR_TYPE_UNAVAILABLE);
         return res;
     }
-    bool fresh_task = true;
-    for (const auto & message : body["messages"]) {
-        if (message.value("role", "") == "assistant") {
-            fresh_task = false;
-        }
+    int64_t budget = last_role == "user" ? glimmer_parse_budget(last) : 0;
+    const bool fresh_task = budget > 0 || glimmer_is_new_task(body["messages"]);
+    const auto task = glimmer_task_messages(body["messages"]);
+    turn->session_key = glimmer_session_key(req, task, fresh_task);
+    if (!fresh_task) {
+        budget = glimmer_recover_budget(turn->session_key, task);
     }
-    turn->session_key = glimmer_session_key(req, body["messages"]);
     turn->session = glimmer_session_for(turn->session_key, seconds, fresh_task);
-    if (fresh_task && turn->session.work_until == glimmer_clock::time_point{}) {
-        if (const int64_t budget = glimmer_parse_budget(body["messages"]); budget > 0) {
-            glimmer_session_set_budget(turn->session_key, turn->session, budget);
-        }
+    if (budget > 0) {
+        glimmer_session_set_budget(turn->session_key, turn->session, budget);
     }
     turn->pass_tokens = pass_tokens == -1 ? GLIMMER_PERSISTENT_PASS_TOKENS : pass_tokens;
     turn->stream = stream;
