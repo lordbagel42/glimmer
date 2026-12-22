@@ -1262,6 +1262,9 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 16, 4, true,   72, 13, 2048));
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32,  4, 2, false, 202, 24,  512));
     }
+    // CUDA wide MMQ: a partial row tile and column tile, tiles split over CUDA blocks
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ2_XS, GGML_TYPE_F32, 4219, 203, 1536, { 1, 1 }, { 1, 1 }));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ2_XS, GGML_TYPE_F32, 8448, 256, 6656, { 1, 1 }, { 1, 1 }));
     // MXFP4 3 column groups (17-24 columns) and BF16 src1 with few-row MMQ (on Blackwell W4A8 exercises ncg=3)
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32,  1000, 21, 4608));
     test_cases.emplace_back(new test_mul_mat_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_BF16, 1000, 13, 2304));
