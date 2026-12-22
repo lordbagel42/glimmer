@@ -7060,6 +7060,46 @@ int64_t glimmer_recover_budget(const std::string & key, const std::vector<const 
     return 0;
 }
 
+// how often the task's last tool step was already made with the same calls and the same results, digits aside
+// (they hold durations and timestamps); 0 unless this shows a loop: 3 equal steps, or 2 that also reason equally
+int glimmer_count_loop(const json & messages) {
+    struct tool_step {
+        std::string calls;
+        std::string results;
+        std::string reasoning;
+    };
+    std::vector<tool_step> steps; // newest first
+    std::string results;
+    for (size_t i = messages.size(); i-- > 0;) {
+        const auto & message = messages[i];
+        const std::string role = message.value("role", "");
+        if (role == "tool") {
+            std::string text = message.value("content", json()).dump();
+            text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c); }), text.end());
+            results += text + "\n";
+        } else if (role == "assistant") {
+            if (!message.contains("tool_calls") || message["tool_calls"].empty()) {
+                break;
+            }
+            std::string calls;
+            for (const auto & call : message["tool_calls"]) {
+                calls += call.value("function", json()).dump() + "\n";
+            }
+            steps.push_back({calls, results, message.value("reasoning_content", json("")).dump()});
+            results.clear();
+        }
+    }
+    int same = 0;
+    int same_reasoning = 0;
+    for (const auto & step : steps) {
+        if (step.calls == steps[0].calls && step.results == steps[0].results) {
+            ++same;
+            same_reasoning += step.reasoning == steps[0].reasoning && step.reasoning.size() > 2;
+        }
+    }
+    return same >= 3 || same_reasoning >= 2 ? same : 0;
+}
+
 int64_t glimmer_budget_remaining(const glimmer_persistent_session & session) {
     if (session.work_until == glimmer_clock::time_point{}) {
         return 0;
@@ -7273,9 +7313,18 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
         " The work budget ends at " + clock["work_budget_ends"].get<std::string>() +
         " (" + std::to_string(clock["work_budget_remaining_seconds"].get<int64_t>() / 60) + " minutes remain).";
     if (last_role == "tool") {
-        if (!budget_note.empty()) {
+        std::string note = budget_note.empty() ? "" : budget_note + " Continue the task. Do not mention this note.";
+        if (const int count = glimmer_count_loop(turn->messages); count > 0) {
+            SRV_WRN("Persistent task repeats a tool step, count = %d\n", count);
+            note += " You are repeating yourself. You already made this exact call " + std::to_string(count) +
+                " times in this task and got the same result each time. The result will not change. "
+                "Do not make this call again, and do not repeat the steps that followed it before. Use what the earlier results already show: "
+                "take a step you have not taken yet, or finish and report what you found and what is still open. "
+                "Only if you are waiting for something to change, wait longer before you check it again.";
+        }
+        if (!note.empty()) {
             // part of the tool result: a user message here would look like a new request to the model
-            const std::string note = "\n\n[Glimmer Persistent mode]" + budget_note + " Continue the task. Do not mention this note.";
+            note = "\n\n[Glimmer Persistent mode]" + note;
             auto & content = turn->messages.back()["content"];
             if (content.is_array()) {
                 content.push_back({{"type", "text"}, {"text", note}});
