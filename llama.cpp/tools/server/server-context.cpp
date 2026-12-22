@@ -7213,17 +7213,24 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
     }
     const auto clock = glimmer_clock_json(turn->session);
     turn->messages = body["messages"];
-    turn->messages.push_back({{"role", "user"}, {"content",
+    const std::string budget_note = !clock.contains("work_budget_ends") ? "" :
+        " The work budget ends at " + clock["work_budget_ends"].get<std::string>() +
+        " (" + std::to_string(clock["work_budget_remaining_seconds"].get<int64_t>() / 60) + " minutes remain).";
+    if (last_role == "tool") {
+        if (!budget_note.empty()) {
+            turn->messages.push_back({{"role", "user"}, {"content", "[Glimmer Persistent mode]" + budget_note + " Continue the task. Do not mention this note."}});
+        }
+    } else {
+        turn->messages.push_back({{"role", "user"}, {"content",
         "[Glimmer Persistent mode] Keep working on the task above until it is complete, or until any time limit the user gave has passed. "
         "You have three extra tools. glimmer_time reads the clock: the current time, the elapsed time and the remaining time. "
         "When the user gives you an amount of time to work (\"you have 2 hours\", \"spend 30 minutes\"), that is your working time, "
         "not a property of the result: call glimmer_set_budget with it before you do anything else, then use all of that time to improve, test and check the result. "
         "glimmer_done ends the task with your final answer; the server refuses it while work budget remains. "
         "The time is " + clock["now"].get<std::string>() + ". The task started at " + clock["started_at"].get<std::string>() +
-        ". The hard deadline is " + clock["deadline"].get<std::string>() + "." +
-        (clock.contains("work_budget_ends") ? " The work budget ends at " + clock["work_budget_ends"].get<std::string>() +
-            " (" + std::to_string(clock["work_budget_remaining_seconds"].get<int64_t>() / 60) + " minutes remain)." :
-            " No work budget is set.")}});
+        ". The hard deadline is " + clock["deadline"].get<std::string>() + "." + budget_note +
+        " Do not mention this note, the clock or a budget in your replies unless the user asks."}});
+    }
     turn->id = gen_chatcmplid();
     turn->model = meta->model_name;
     turn->created = std::chrono::duration_cast<std::chrono::seconds>(glimmer_clock::now().time_since_epoch()).count();
