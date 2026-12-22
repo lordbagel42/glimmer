@@ -1,0 +1,68 @@
+/// The `glimmer` program: starts, deploys and maintains the Glimmer server.
+namespace glimmer
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Start the server (settings come from environment variables)")
+    Start,
+    @cli.Command(help: "Stop the server")
+    Stop,
+    @cli.Command(help: "Give the live service on LEGION a new service.env, with rollback")
+    Deploy {
+        @cli.Command(positional: true)
+        env_file: str,
+    },
+    @cli.Command(help: "Fast-forward the clean main checkout in this directory")
+    Sync,
+    @cli.Command(help: "Build the CPU server and run the tests that need no model")
+    Check,
+    @cli.Command(help: "Show, take and free the work locks that all threads share")
+    Lock {
+        @cli.Command(help: "Your name, when you do not run in an Amp thread")
+        agent: Option<str>,
+        action: LockAction,
+    },
+    @cli.Command(help: "Fuse the attention and feed-forward tensors of a GGUF model")
+    Pack {
+        @cli.Command(positional: true)
+        base: str,
+        @cli.Command(positional: true)
+        out: str,
+        @cli.Command(help: "Model that gives the attention rows of --layers")
+        qkv: Option<str>,
+        @cli.Command(default: "all", help: "Comma-separated layers to take from --qkv")
+        layers: str,
+    },
+    @cli.Command(help: "Keep only the listed token rows of a drafter head")
+    SubsetHead {
+        @cli.Command(positional: true)
+        input: str,
+        @cli.Command(positional: true)
+        out: str,
+        @cli.Command(positional: true, help: "File with one token ID per line")
+        ids: str,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    cli.run_as<Command>("glimmer", "") { command =>
+        try {
+            match command {
+                .Start => provide { std.sys.ProcSys } { start_server()? },
+                .Stop => stop_server()?,
+                .Deploy { env_file } => deploy(env_file)?,
+                .Sync => sync_checkout()?,
+                .Check => check_cpu()?,
+                .Lock { agent, action } => lock_command(agent, action)?,
+                .Pack { base, out, qkv, layers } => pack(base, out, qkv, layers)?,
+                .SubsetHead { input, out, ids } => subset_head(input, out, ids)?,
+            }
+            0
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
+        }
+    }
+}

@@ -12,7 +12,7 @@ Environment=FOREGROUND=1
 Environment=WAIT_GPU=1
 Environment=PROSE_MODE=smart
 EnvironmentFile=-/home/raygen/Projects/local-glimmer/service.env
-ExecStart=/home/raygen/Projects/local-glimmer/start.sh
+ExecStart=/home/raygen/Projects/local-glimmer/build/glimmer start
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

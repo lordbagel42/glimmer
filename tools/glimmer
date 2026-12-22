@@ -1,0 +1,36 @@
+#!/bin/sh
+# Runs build/glimmer. Builds it first when it is missing or older than its source, and installs the
+# pinned Blood compiler when that is missing. This part is shell because it runs before the binary exists.
+set -eu
+version=0.0.19
+sha256=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin=$root/build/glimmer
+blood=$HOME/.local/share/blood-$version
+
+stale() { [ ! -x "$bin" ] || [ -n "$(find "$root/tools/src" "$root/tools/package.blood" "$root/tools/package.lock" -newer "$bin")" ]; }
+
+if stale; then
+  mkdir -p "$root/build" "$HOME/.local/share"
+  exec 9>"$root/build/.glimmer-build.lock"
+  flock 9
+  if [ ! -x "$blood/blood" ]; then
+    [ "$(uname -sm)" = 'Linux x86_64' ] || { echo 'tools/glimmer installs Blood only on Linux x86_64' >&2; exit 1; }
+    tmp=$(mktemp -d "$blood.XXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    echo "Installing Blood $version" >&2
+    curl -fsSL -o "$tmp/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-linux-x86_64.tar.gz"
+    echo "$sha256  $tmp/blood.tar.gz" | sha256sum -c --quiet -
+    mkdir "$tmp/blood"
+    tar -xzf "$tmp/blood.tar.gz" -C "$tmp/blood"
+    mv -T "$tmp/blood" "$blood" 2>/dev/null || [ -x "$blood/blood" ]
+    rm -rf "$tmp"
+  fi
+  if stale; then
+    command -v "${BLOOD_CC:-clang}" >/dev/null || { echo 'Blood needs Clang 16 or newer: sudo apt-get install clang' >&2; exit 1; }
+    (cd "$root/tools" && "$blood/blood" build -o "$bin.new" >&2)
+    mv "$bin.new" "$bin"
+  fi
+  exec 9>&-
+fi
+exec "$bin" "$@"

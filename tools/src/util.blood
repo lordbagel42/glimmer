@@ -1,0 +1,67 @@
+/// Helpers that every Glimmer command shares: errors, output and child processes.
+namespace glimmer
+
+/// Why a command stopped. `main` prints the message and exits with status 1.
+pub struct Stop { message: str }
+
+pub fn io_stop(e: std.sys.IoError) -> Stop { Stop { message: "${e.path}: ${e.kind.message()}" } }
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { Stop } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe("$line\n")?
+    } catch {
+        e => fail io_stop(e),
+    }
+}
+
+/// `words` as a command that captures its output. Its stdin is `/dev/null`.
+pub fn command(words: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(words)
+    cmd.stdout = .Capture
+    cmd
+}
+
+pub fn exited_zero(status: std.sys.Exit) -> bool { status is .Code(code) && code == 0 }
+
+/// Runs `cmd` and returns its output, whatever its exit status is.
+pub fn run(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { Stop } {
+    try { std.sys.Process.run_status(cmd)? } catch { e => fail io_stop(e) }
+}
+
+/// The standard output of `words` without the space around it. Stops when the command fails.
+pub fn output_of(words: Vec<str>) -> str needs { std.sys.Process } fails { Stop } {
+    let out = run(command(words))?
+    if !exited_zero(out.status) {
+        fail Stop { message: "${std.text.join(words, " ")} failed: ${out.stderr.trim()}" }
+    }
+    out.stdout.trim()
+}
+
+/// Whether `words` starts and exits with status 0.
+pub fn succeeds(words: Vec<str>) -> bool needs { std.sys.Process } {
+    try { exited_zero(std.sys.Process.run_status(command(words))?.status) } catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs `words` with the terminal's own output streams. Stops when the command fails.
+pub fn run_shown(words: Vec<str>) needs { std.sys.Process } fails { Stop } {
+    let cmd = command(words)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    if !exited_zero(run(cmd)?.status) { fail Stop { message: "${words[0]} failed" } }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn pause_ms(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+/// The checkout that holds this program, which is always at `build/glimmer`.
+pub fn root() -> str needs { std.sys.Process } fails { Stop } {
+    try {
+        std.path.parent(std.path.parent(std.sys.Process.self_path()?)?)?
+    } catch {
+        std.sys.IoError { path, kind } => fail Stop { message: "$path: ${kind.message()}" },
+        std.NotFound { .. } => fail Stop { message: "run this program from build/glimmer in a checkout" },
+    }
+}

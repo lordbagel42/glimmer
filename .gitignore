@@ -1,6 +1,7 @@
 /.amp/in/
 /.amp/portals/*
 /build/
+/tools/.blood/
 /models
 /.kv-cache/
 /.draft-learn/

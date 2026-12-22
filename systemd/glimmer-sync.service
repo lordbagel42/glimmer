@@ -8,5 +8,5 @@ User=amp
 NoNewPrivileges=yes
 Environment=GIT_TERMINAL_PROMPT=0
 WorkingDirectory=/home/raygen/Projects/glimmer
-ExecStart=/usr/local/libexec/glimmer-sync
+ExecStart=/usr/local/libexec/glimmer sync
 TimeoutStartSec=2min

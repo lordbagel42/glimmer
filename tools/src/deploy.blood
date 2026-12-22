@@ -1,0 +1,105 @@
+/// Changes the settings of the live service on LEGION, and keeps the source checkout current.
+namespace glimmer
+
+const LIVE: str = "/home/raygen/Projects/local-glimmer"
+const LIVE_PORT: str = "8001"
+
+@derive(std.Json, Copy)
+struct Slot { is_processing: bool }
+
+/// How many slots work on a request. A server that does not answer has no busy slots.
+priv fn busy_slots() -> u64 needs { std.sys.Process } fails { Stop } {
+    let out = run(command(["curl", "-fsS", "http://127.0.0.1:$LIVE_PORT/slots"]))?
+    if !exited_zero(out.status) { return 0 }
+    count_busy(out.stdout)?
+}
+
+pub fn count_busy(slots_json: str) -> u64 fails { Stop } {
+    let slots = try { std.json.decode<Vec<Slot>>(slots_json)? } catch { e => fail Stop { message: "/slots: ${e.format()}" } }
+    let busy: u64 = 0
+    for slot in slots { if slot.is_processing { busy += 1 } }
+    busy
+}
+
+priv fn restart_live() -> bool needs { std.sys.Process } {
+    succeeds([
+        "sudo", "-n", "-u", "raygen", "XDG_RUNTIME_DIR=/run/user/1000",
+        "systemctl", "--user", "restart", UNIT,
+    ])
+}
+
+/// Waits up to 60 seconds for the live server.
+priv fn wait_healthy() -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..240 {
+        if healthy(LIVE_PORT) { return true }
+        pause_ms(250)
+    }
+    false
+}
+
+/// Replaces `service.env` with `new_env` and restarts the service. Restores the old file when the
+/// service does not become healthy.
+pub fn deploy(new_env: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    need_lock("legion")?
+    let target = "$LIVE/service.env"
+    let (new, old) = try {
+        let new = std.sys.Fs.read(new_env)?
+        let old: Option<Vec<u8>> = if std.sys.Fs.exists(target)? { .Some(std.sys.Fs.read(target)?) } else { .None }
+        (new, old)
+    } catch {
+        e => fail io_stop(e),
+    }
+    for _ in 0..120 {
+        if busy_slots()? == 0 { break }
+        pause_ms(500)
+    }
+    say("busy slots at swap: ${busy_slots()?}")?
+
+    try { std.sys.Fs.write(target, new)? } catch { e => fail io_stop(e) }
+    let timer = std.time.Timer.start()
+    if restart_live() && wait_healthy() {
+        let ms = timer.elapsed_ms()
+        say("healthy after ${ms / 1000}.${ms % 1000 / 100}s")?
+        return run_shown(["nvidia-smi", "--query-gpu=memory.used,memory.free", "--format=csv,noheader"])?
+    }
+
+    std.sys.Stdio.eprintln("new config failed, rolling back")
+    let journal = run(command([
+        "sudo", "-n", "journalctl", "_SYSTEMD_USER_UNIT=$UNIT", "--since", "-2min", "--no-pager", "-o", "cat", "-n", "15",
+    ]))?
+    std.sys.Stdio.eprintln(journal.stdout)
+    try {
+        if old is .Some(bytes) { std.sys.Fs.write(target, bytes)? } else { std.sys.Fs.remove(target)? }
+    } catch {
+        e => fail io_stop(e),
+    }
+    let restored = restart_live() && wait_healthy()
+    fail Stop {
+        message: if restored { "the old config is live again" } else { "the old config is also not healthy: check $UNIT now" },
+    }
+}
+
+/// Fast-forwards a clean `main` checkout to origin. Never merges, resets or runs the incoming code.
+/// Works on the checkout in the current directory, because the installed copy is outside it.
+pub fn sync_checkout() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let lock_file = output_of(["git", "rev-parse", "--git-path", "glimmer-sync.lock"])?
+    try {
+        std.sys.Fs.with_lock(lock_file, .ExclusiveNonBlocking) { => sync_locked()? }?
+    } catch {
+        std.sys.IoError { kind, .. } if kind is .WouldBlock => say("Skipped checkout: another sync is running.")?,
+        std.sys.IoError { kind, path } => fail Stop { message: "$path: ${kind.message()}" },
+        Stop { message } => fail Stop { message },
+    }
+}
+
+priv fn sync_locked() needs { std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let _ = output_of(["git", "fetch", "--prune", "--no-tags", "--no-recurse-submodules", "origin"])?
+    if output_of(["git", "branch", "--show-current"])? != "main" { return say("Skipped checkout: not on main.")? }
+    let target = output_of(["git", "rev-parse", "--verify", "refs/remotes/origin/main"])?
+    if output_of(["git", "rev-parse", "HEAD"])? == target { return }
+    if !output_of(["git", "status", "--porcelain"])?.is_empty() { return say("Skipped checkout: local changes.")? }
+    if !succeeds(["git", "merge-base", "--is-ancestor", "HEAD", target.clone()]) {
+        fail Stop { message: "Cannot fast-forward main. Check local commits and remote history." }
+    }
+    run_shown(["git", "merge", "--ff-only", "--no-overwrite-ignore", "--no-stat", target])?
+}

@@ -1,0 +1,261 @@
+/// Rewrites GGUF model files for the fork. The input is memory-mapped, and tensor data goes from the
+/// map to the output file, so a run needs little memory even for a model of many gigabytes.
+namespace glimmer
+
+const GGUF_VERSION: u32 = 3
+/// Magic, version, tensor count and metadata count come before the metadata.
+const GGUF_PREFIX: u64 = 24
+const FLUSH_BYTES: u64 = 1_048_576
+
+/// Bytes that the output copies from input file `source`.
+@derive(Copy)
+struct Part { source: u64, at: u64, len: u64 }
+
+/// One tensor of the output file.
+struct Planned {
+    name: str
+    elem_type: u32
+    dims: [u64; 4]
+    parts: Vec<Part>
+}
+
+/// A tensor of an input file.
+struct Tensor {
+    name: str
+    elem_type: u32
+    dims: [u64; 4]
+    at: u64
+    len: u64
+}
+
+/// The checked tensor table of a GGUF file.
+struct Model {
+    path: str
+    info: gguf.Info
+    tensors: Vec<Tensor>
+}
+
+priv fn read_model(path: str, bytes: [u8]) -> Model fails { Stop } {
+    let info = gguf.inspect_strict(bytes, bytes.len())
+    if !info.is_ok() { fail Stop { message: "$path is not a valid GGUF file" } }
+    let tensors: Vec<Tensor> = []
+    let table = gguf.TensorIter.new(info)
+    while table.next(bytes) is .Some(t) {
+        let (.Some(name), .Some(span)) = (t.name.to_str(bytes), gguf.tensor_data_span(info, t)) else {
+            fail Stop { message: "$path has a damaged tensor table" }
+        }
+        tensors.push(Tensor { name, elem_type: t.elem_type, dims: t.dims, at: span.offset, len: span.len })
+    }
+    Model { path: path.clone(), info, tensors }
+}
+
+pub fn Model.tensor(m: Model, name: str) -> view Tensor fails { Stop } {
+    for i in 0..m.tensors.len() {
+        if m.tensors[i].name == name { return m.tensors[i] }
+    }
+    fail Stop { message: "missing tensor $name in ${m.path}" }
+}
+
+/// Stacks the rows of `pieces`, which are (input file, tensor) pairs, into one matrix.
+priv fn stack_rows(models: Vec<Model>, pieces: Vec<(u64, str)>, name: str) -> Planned fails { Stop } {
+    let first = models[pieces[0].0].tensor(pieces[0].1)?
+    let width = first.dims[0]
+    let rows: u64 = 0
+    let parts: Vec<Part> = []
+    for piece in pieces {
+        let t = models[piece.0].tensor(piece.1)?
+        if t.elem_type != first.elem_type || t.dims[0] != width || t.dims[2] != 1 || t.dims[3] != 1 {
+            fail Stop { message: "type/shape mismatch in $name" }
+        }
+        rows += t.dims[1]
+        parts.push(Part { source: piece.0, at: t.at, len: t.len })
+    }
+    Planned { name: name.clone(), elem_type: first.elem_type, dims: [width, rows, 1, 1], parts }
+}
+
+/// The block number in a name such as `blk.12.attn_q.weight`.
+priv fn layer_of(name: str) -> Option<u64> {
+    if !name.starts_with("blk.") { return .None }
+    let words = name.split(".")
+    try { .Some(std.num.parse_u64(words[1])?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// The layers in `text`: `.None` for `all`, else the numbers between the commas.
+priv fn parse_layers(text: str) -> Option<Set<u64>> fails { Stop } {
+    if text == "all" { return .None }
+    let layers: Set<u64> = Set.new()
+    for word in text.split(",") {
+        let _ = layers.insert(try { std.num.parse_u64(word)? } catch {
+            std.Malformed { .. } => fail Stop { message: "bad layer number '$word'" },
+            std.Overflow { .. } => fail Stop { message: "bad layer number '$word'" },
+        })
+    }
+    .Some(layers)
+}
+
+/// The fused layout: `attn_qkv` is [attn_q; attn_gate; attn_k], `ffn_up` is [ffn_gate; ffn_up], and the
+/// identity `attn_k_norm` is gone. `models[1]`, when present, gives the attention rows of `layers`.
+priv fn plan_fused(models: Vec<Model>, layers: Option<Set<u64>>) -> Vec<Planned> fails { Stop } {
+    let plan: Vec<Planned> = []
+    for t in models[0].tensors {
+        let name = t.name
+        if name.ends_with(".attn_gate.weight") || name.ends_with(".attn_k.weight")
+            || name.ends_with(".ffn_gate.weight") || name.ends_with(".attn_k_norm.weight") { continue }
+        if name.ends_with(".attn_q.weight") {
+            let block = name.replace(".attn_q.weight", "")
+            let chosen = match layers {
+                .None => true,
+                .Some(set) => (layer_of(name) is .Some(n)) && set.contains(layer_of(name) ?? 0),
+            }
+            let source: u64 = if models.len() > 1 && chosen { 1 } else { 0 }
+            plan.push(stack_rows(models, [
+                (source, "$block.attn_q.weight"),
+                (source, "$block.attn_gate.weight"),
+                (source, "$block.attn_k.weight"),
+            ], "$block.attn_qkv.weight")?)
+        } else if name.ends_with(".ffn_up.weight") {
+            let block = name.replace(".ffn_up.weight", "")
+            plan.push(stack_rows(models, [(0, "$block.ffn_gate.weight"), (0, name.clone())], name)?)
+        } else {
+            plan.push(Planned {
+                name: name.clone(), elem_type: t.elem_type, dims: t.dims,
+                parts: [Part { source: 0, at: t.at, len: t.len }],
+            })
+        }
+    }
+    plan
+}
+
+/// The model with only the head rows whose token ID is in `keep`. `d2t` has the token ID of each row.
+priv fn plan_subset(models: Vec<Model>, bytes: [u8], keep: Set<u64>) -> Vec<Planned> fails { Stop } {
+    let head = models[0].tensor("output.weight")?
+    let d2t = models[0].tensor("d2t")?
+    let rows = d2t.dims[0]
+    if d2t.elem_type != 26 || head.dims[1] != rows {
+        fail Stop { message: "output.weight and d2t do not have the same rows" }
+    }
+    let row_len = head.len / rows
+    let head_parts: Vec<Part> = []
+    let id_parts: Vec<Part> = []
+    for r in 0..rows {
+        let id = std.bytes.load_u32_le(bytes, d2t.at + r * 4)
+        if keep.contains(id.to_u64()) {
+            head_parts.push(Part { source: 0, at: head.at + r * row_len, len: row_len })
+            id_parts.push(Part { source: 0, at: d2t.at + r * 4, len: 4 })
+        }
+    }
+    let kept = head_parts.len()
+    if kept == 0 || kept % 256 != 0 { fail Stop { message: "row count $kept is not a multiple of 256" } }
+    let plan: Vec<Planned> = []
+    for t in models[0].tensors {
+        let (dims, parts): ([u64; 4], Vec<Part>) = match t.name {
+            "output.weight" => ([head.dims[0], kept, 1, 1], head_parts.clone()),
+            "d2t" => ([kept, 1, 1, 1], id_parts.clone()),
+            _ => (t.dims, [Part { source: 0, at: t.at, len: t.len }]),
+        }
+        plan.push(Planned { name: t.name.clone(), elem_type: t.elem_type, dims, parts })
+    }
+    plan
+}
+
+priv fn pad_to(mut out: std.bytes.Bytes, written: u64, alignment: u64) {
+    for _ in 0..(alignment - written % alignment) % alignment { out.push_byte(0) }
+}
+
+/// Writes the metadata of `model` and the tensors of `plan` to `path`. The file appears only when it
+/// is complete.
+priv fn write_model(path: str, model: Model, inputs: [[u8]], plan: Vec<Planned>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let align = model.info.alignment
+    let out = std.bytes.Bytes.new()
+    out.push_str("GGUF")
+    out.push_u32_le(GGUF_VERSION)
+    out.push_u64_le(plan.len())
+    out.push_u64_le(model.info.kv_count)
+    out.push_bytes(inputs[0][GGUF_PREFIX..model.info.tensor_table_offset])
+    let offset: u64 = 0
+    for t in plan {
+        out.push_u64_le(t.name.len())
+        out.push_str(t.name)
+        // This fork of ggml always writes 4 dimensions.
+        out.push_u32_le(4)
+        for d in t.dims { out.push_u64_le(d) }
+        out.push_u32_le(t.elem_type)
+        out.push_u64_le(offset)
+        for p in t.parts { offset += p.len }
+        offset += (align - offset % align) % align
+    }
+    let header = out.len()
+    pad_to(mut out, header, align)
+
+    let file = std.sys.AtomicFile.create(path, 0o644)?
+    try {
+        for t in plan {
+            let len: u64 = 0
+            for p in t.parts {
+                let data = inputs[p.source][p.at..p.at + p.len]
+                len += p.len
+                if out.len() + p.len > FLUSH_BYTES {
+                    file.write_all(out.view_of())?
+                    out.clear()
+                }
+                if p.len > FLUSH_BYTES { file.write_all(data)? } else { out.push_bytes(data) }
+            }
+            pad_to(mut out, len, align)
+        }
+        file.write_all(out.view_of())?
+    } catch {
+        e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        }
+    }
+    std.sys.AtomicFile.commit(move file)?
+}
+
+priv fn map_file(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: "cannot open $path: ${kind.message()}" },
+    }
+}
+
+/// Writes the fused version of `base` to `out`. `qkv` gives the attention rows of `layers`, if set.
+pub fn pack(base: str, out: str, qkv: Option<str>, layers: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let base_map = map_file(base)?
+    defer { std.ReadMap.close(move base_map) ?? () }
+    let alt_map = if qkv is .Some(path) { map_file(path)? } else { std.ReadMap.empty() }
+    defer { std.ReadMap.close(move alt_map) ?? () }
+    let inputs = [base_map.view_of(), alt_map.view_of()]
+    let models: Vec<Model> = [read_model(base, inputs[0])?]
+    if qkv is .Some(path) { models.push(read_model(path, inputs[1])?) }
+    let plan = plan_fused(models, parse_layers(layers)?)?
+    say("writing $out")?
+    try { write_model(out, models[0], inputs, plan)? } catch { e => fail io_stop(e) }
+}
+
+/// Writes `input` to `out` with only the head rows of the token IDs in the file `ids`.
+pub fn subset_head(input: str, out: str, ids: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let keep: Set<u64> = Set.new()
+    let text = try { std.sys.Fs.read_text(ids)? } catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: "$ids: ${kind.message()}" },
+        std.Malformed { .. } => fail Stop { message: "$ids is not text" },
+    }
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let _ = keep.insert(try { std.num.parse_u64(line.trim())? } catch {
+            std.Malformed { .. } => fail Stop { message: "bad token ID '$line' in $ids" },
+            std.Overflow { .. } => fail Stop { message: "bad token ID '$line' in $ids" },
+        })
+    }
+    let map = map_file(input)?
+    defer { std.ReadMap.close(move map) ?? () }
+    let inputs = [map.view_of()]
+    let models: Vec<Model> = [read_model(input, inputs[0])?]
+    let plan = plan_subset(models, inputs[0], keep)?
+    try { write_model(out, models[0], inputs, plan)? } catch { e => fail io_stop(e) }
+    for t in plan {
+        if t.name == "d2t" { say("kept ${t.dims[0]} of ${models[0].tensor("d2t")?.dims[0]} rows")? }
+    }
+}
