@@ -7242,6 +7242,23 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
         if (expired()) {
             return terminate("deadline", "length");
         }
+        // a pass that only reads the clock, or tries to finish while budget remains, does no work:
+        // keep only the latest such exchange in the context, and wait after the second one in a row
+        const auto mark_idle = [&](bool idle) {
+            if (idle && turn->idle_passes > 0) {
+                while (turn->messages.size() > turn->idle_from) {
+                    turn->messages.erase(turn->messages.size() - 1);
+                }
+            }
+            turn->idle_passes = idle ? turn->idle_passes + 1 : 0;
+            turn->idle_from = turn->messages.size();
+        };
+        const auto wait_if_idle = [&]() {
+            if (turn->idle_passes >= 2) {
+                const int64_t left = glimmer_budget_remaining(turn->session);
+                turn->wait_until = glimmer_clock::now() + std::chrono::seconds(std::min<int64_t>(std::max<int64_t>(left - 30, 1), 300));
+            }
+        };
         // retry a failed pass with a nudge; give up after 3 failures in a row
         const auto retry = [&](const char * why) {
             turn->reader.reset();
@@ -7394,18 +7411,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                     calls.push_back({{"id", call.id}, {"type", "function"},
                         {"function", {{"name", call.name}, {"arguments", call.arguments}}}});
                 }
-                bool idle = text.empty();
+                bool idle = true;
                 for (const auto & call : server_calls) {
                     idle = idle && (call.name == "glimmer_time" || call.name == "glimmer_done");
                 }
-                if (idle && turn->idle_passes > 0) {
-                    // keep only the latest clock-only exchange in the context
-                    while (turn->messages.size() > turn->idle_from) {
-                        turn->messages.erase(turn->messages.size() - 1);
-                    }
-                }
-                turn->idle_passes = idle ? turn->idle_passes + 1 : 0;
-                turn->idle_from = turn->messages.size();
+                mark_idle(idle);
                 turn->messages.push_back({{"role", "assistant"}, {"content", text}, {"tool_calls", calls}});
                 for (const auto & call : server_calls) {
                     json args = json::object();
@@ -7442,11 +7452,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                     }
                     turn->messages.push_back({{"role", "tool"}, {"tool_call_id", call.id}, {"content", clock.dump()}});
                 }
-                if (turn->idle_passes >= 3) {
-                    // still idle after the nudges: sleep up to 5 minutes, then give the model another chance
-                    const int64_t left = glimmer_budget_remaining(turn->session);
-                    turn->wait_until = glimmer_clock::now() + std::chrono::seconds(std::min<int64_t>(std::max<int64_t>(left - 30, 1), 300));
-                }
+                wait_if_idle();
                 progress(text);
                 if (out.empty() && turn->stream) {
                     out = ": glimmer persistent clock\n\n";
@@ -7462,11 +7468,13 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
             }
             if (const int64_t budget_left = glimmer_budget_remaining(turn->session); budget_left > 60) {
                 // a plain answer does not end the task while work budget remains
+                mark_idle(true);
                 turn->messages.push_back({{"role", "assistant"}, {"content", text}});
                 turn->messages.push_back({{"role", "user"}, {"content",
                     "[Glimmer Persistent mode] " + std::to_string(budget_left / 60) + " minutes of the user's work budget remain. "
                     "Do not stop. Use your tools to improve, test and check the result, then call glimmer_done after " +
                     glimmer_time_text(turn->session.work_until) + "."}});
+                wait_if_idle();
                 progress(text);
                 if (out.empty() && turn->stream) {
                     out = ": glimmer persistent budget\n\n";
