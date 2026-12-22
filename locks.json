@@ -1,4 +1,10 @@
 {
+  "legion": {
+    "doing": "KVQSA window 4: dense vs sparse at 256K",
+    "expires": "2026-12-22T23:02:32+00:00",
+    "owner": "https://ampcode.com/threads/T-01a29ef7-6aab-770b-a63a-b5f775fd39c2",
+    "since": "2026-12-22T22:02:32+00:00"
+  },
   "tools": {
     "doing": "Rewrite the Glimmer launchers and tools (start.sh, stop.sh, tools/) in Blood",
     "expires": "2026-12-23T01:56:35+00:00",
