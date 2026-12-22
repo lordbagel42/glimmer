@@ -37,6 +37,7 @@ llama_kv_qsa::llama_kv_qsa(const llama_model &                     model,
                            bool                                    offload,
                            uint32_t                                kv_size,
                            uint32_t                                n_seq_max,
+                           uint32_t                                n_ubatch,
                            const llama_kv_cache::layer_filter_cb & filter) :
     hparams(model.hparams),
     kpool(hparams.indexer_kpool),
@@ -46,31 +47,109 @@ llama_kv_qsa::llama_kv_qsa(const llama_model &                     model,
 
     // one key head without rotation, and no V (see llama_memory_hybrid_idx)
     std::fill(hparams.n_head_kv_arr.begin(), hparams.n_head_kv_arr.end(), 1);
-    hparams.n_embd_head_k_full     = 2 * n_embd;
+    hparams.n_embd_head_k_full     = n_embd;
     hparams.rope_type              = LLAMA_ROPE_TYPE_NONE;
     hparams.n_embd_head_k_mla_impl = n_embd;
     hparams.n_embd_head_v_mla_impl = n_embd;
 
-    LLAMA_LOG_INFO("%s: creating QSA index, size = %u cells, top_k = %u, recent = %u\n", __func__, kv_size, top_k,
-                   n_recent);
+    // a sequence can wait with the raw keys of one ubatch until its next decode
+    n_raw   = std::min(kv_size, 8 * n_ubatch);
+    n_pools = kv_size / kpool;
+
+    LLAMA_LOG_INFO("%s: creating QSA index, size = %u cells, rows = %u raw + %u pooled, top_k = %u, recent = %u\n",
+                   __func__, kv_size, n_raw, n_pools, top_k, n_recent);
 
     store = std::make_unique<llama_kv_cache>(model, no_alloc, hparams, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, offload,
-                                             true, kv_size, n_seq_max, 0, LLAMA_SWA_TYPE_NONE, nullptr, filter, nullptr,
-                                             nullptr, "idx_");
+                                             true, n_raw + n_pools + 1, n_seq_max, 0, LLAMA_SWA_TYPE_NONE, nullptr,
+                                             filter, nullptr, nullptr, "idx_");
 
-    cell_gen.assign(kv_size, 1);
-    pool_cells.assign((size_t) kv_size * kpool, 0);
-    pool_gens.assign((size_t) kv_size * kpool, 0);
+    cell_raw.resize(kv_size);
+    raw_cell.resize(n_raw);
+    cell_pool.resize(kv_size);
+    pool_cells.resize((size_t) n_pools * kpool);
+    pool_ready.resize(n_pools);
     ub_epoch.assign(kv_size, 0);
-    claim_epoch.assign(kv_size, 0);
-    claim_pool.assign(kv_size, 0);
+    claim_epoch.assign(n_pools, 0);
+    claim_id.assign(n_pools, 0);
+    reset();
+}
+
+void llama_kv_qsa::reset() {
+    std::fill(cell_raw.begin(), cell_raw.end(), -1);
+    std::fill(raw_cell.begin(), raw_cell.end(), -1);
+    std::fill(cell_pool.begin(), cell_pool.end(), -1);
+    std::fill(pool_ready.begin(), pool_ready.end(), 0);
+    pool_pending.clear();
+    pool_free.resize(n_pools);
+    for (uint32_t i = 0; i < n_pools; ++i) {
+        pool_free[i] = n_pools - 1 - i;
+    }
+    raw_head = 0;
 }
 
 void llama_kv_qsa::clear(bool data) {
     store->clear(data);
     if (data) {
-        std::fill(pool_gens.begin(), pool_gens.end(), 0);
+        reset();
     }
+}
+
+void llama_kv_qsa::free_pool(uint32_t pool) {
+    for (uint32_t k = 0; k < kpool; ++k) {
+        cell_pool[pool_cells[(size_t) pool * kpool + k]] = -1;
+    }
+    pool_ready[pool] = 0;
+    pool_free.push_back(pool);
+}
+
+void llama_kv_qsa::release_cell(uint32_t c) {
+    if (cell_pool[c] >= 0) {
+        free_pool(cell_pool[c]);
+    }
+    if (cell_raw[c] >= 0) {
+        raw_cell[cell_raw[c]] = -1;
+        cell_raw[c]           = -1;
+    }
+}
+
+// the graph of the last plan failed, its raw keys are still there
+void llama_kv_qsa::drop_pending() {
+    for (uint32_t pool : pool_pending) {
+        free_pool(pool);
+    }
+    pool_pending.clear();
+}
+
+uint32_t llama_kv_qsa::add_pool(const uint32_t * members) {
+    GGML_ASSERT(!pool_free.empty());
+    const uint32_t pool = pool_free.back();
+    pool_free.pop_back();
+    for (uint32_t k = 0; k < kpool; ++k) {
+        pool_cells[(size_t) pool * kpool + k] = members[k];
+        cell_pool[members[k]]                 = pool;
+    }
+    return pool;
+}
+
+uint32_t llama_kv_qsa::add_raw(const llama_kv_cells & cells, uint32_t c, uint32_t & n_try) {
+    while (n_try > 0) {
+        --n_try;
+        const uint32_t row = raw_head;
+        raw_head           = (raw_head + 1) % n_raw;
+
+        // rejected drafts leave the keys of empty cells
+        const int32_t old = raw_cell[row];
+        if (old >= 0 && !cells.is_empty(old)) {
+            continue;
+        }
+        if (old >= 0) {
+            cell_raw[old] = -1;
+        }
+        raw_cell[row] = c;
+        cell_raw[c]   = row;
+        return row;
+    }
+    return n_raw + n_pools;
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_kv_qsa::memory_breakdown() const {
@@ -79,7 +158,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_qsa::memory_breakdown() co
 
 llama_kv_qsa::plan llama_kv_qsa::plan_max(const llama_ubatch & ubatch) const {
     plan res;
-    res.n_pool  = GGML_PAD((uint32_t) cell_gen.size() / kpool, 256);
+    res.n_pool  = GGML_PAD(n_pools, 256);
     res.n_new   = qsa_pad_new(ubatch.n_tokens / kpool + 1);
     res.n_near  = GGML_PAD(n_recent + kpool - 1 + ubatch.n_tokens, 256);
     res.n_group = qsa_n_group(ubatch);
@@ -95,6 +174,8 @@ llama_kv_qsa::plan llama_kv_qsa::plan_ubatch(const llama_kv_cache & kv,
     const auto &   cells    = kv.get_cells(0);
     const uint32_t n_tokens = ubatch.n_tokens;
 
+    drop_pending();
+
     if (++epoch == 0) {
         std::fill(ub_epoch.begin(), ub_epoch.end(), 0);
         std::fill(claim_epoch.begin(), claim_epoch.end(), 0);
@@ -103,53 +184,41 @@ llama_kv_qsa::plan llama_kv_qsa::plan_ubatch(const llama_kv_cache & kv,
 
     for (uint32_t c : ub_cells) {
         ub_epoch[c] = epoch;
-        if (++cell_gen[c] == 0) {
-            cell_gen[c] = 1;
-        }
+        release_cell(c);
     }
 
     plan res;
     res.n_group = qsa_n_group(ubatch);
     res.token_root.resize(n_tokens);
 
-    // the pool of kpool consecutive cells, or -1 if other pools of the plan occupy the rows of all its cells
-    auto add_pool = [&](const std::pair<llama_pos, uint32_t> * members) -> int64_t {
-        for (uint32_t m = kpool; m-- > 0;) {
-            const uint32_t rep = members[m].second;
-            if (claim_epoch[rep] == epoch) {
-                // sequences with a common prefix share its pools
-                const int32_t * other = res.pool_idxs.data() + (size_t) claim_pool[rep] * kpool;
-                bool            same  = true;
-                for (uint32_t k = 0; k < kpool; ++k) {
-                    same = same && other[k] == (int32_t) members[k].second;
-                }
-                if (same) {
-                    return claim_pool[rep];
-                }
-                continue;
-            }
-
-            const uint32_t id = res.pool_rep.size();
-            claim_epoch[rep]  = epoch;
-            claim_pool[rep]   = id;
-            res.pool_rep.push_back(rep);
-
-            uint32_t * rep_cells = pool_cells.data() + (size_t) rep * kpool;
-            uint32_t * rep_gens  = pool_gens.data() + (size_t) rep * kpool;
-            bool       valid     = true;
-            for (uint32_t k = 0; k < kpool; ++k) {
-                const uint32_t c = members[k].second;
-                res.pool_idxs.push_back(c);
-                valid = valid && rep_cells[k] == c && rep_gens[k] == cell_gen[c];
-            }
-            if (!valid) {
-                // not valid until commit(), the graph can fail
-                std::fill(rep_gens, rep_gens + kpool, 0);
-                res.new_pools.push_back(id);
-            }
-            return id;
+    // the pool that starts with the first of n cells, or -1. sequences with a common prefix share its pools
+    auto get_pool = [&](const std::pair<llama_pos, uint32_t> * data, size_t n) -> int32_t {
+        if (n < kpool) {
+            return -1;
         }
-        return -1;
+        const int32_t pool = cell_pool[data[0].second];
+        if (pool >= 0) {
+            for (uint32_t k = 0; k < kpool; ++k) {
+                if (pool_cells[(size_t) pool * kpool + k] != data[k].second) {
+                    return -1;
+                }
+            }
+            return pool;
+        }
+        std::vector<uint32_t> members(kpool);
+        for (uint32_t k = 0; k < kpool; ++k) {
+            members[k] = data[k].second;
+            if (cell_pool[members[k]] >= 0 || cell_raw[members[k]] < 0) {
+                return -1;
+            }
+        }
+        const uint32_t res_pool = add_pool(members.data());
+        pool_pending.push_back(res_pool);
+        res.new_rows.push_back(n_raw + res_pool);
+        for (uint32_t c : members) {
+            res.new_idxs.push_back(cell_raw[c]);
+        }
+        return res_pool;
     };
 
     // sequences with the same earlier cells (the draft branches of a sequence) have one root
@@ -196,21 +265,30 @@ llama_kv_qsa::plan llama_kv_qsa::plan_ubatch(const llama_kv_cache & kv,
                 res.roots.emplace_back();
                 auto & root = res.roots.back();
 
-                const size_t n_far = view.n > n_recent ? (view.n - n_recent) / kpool : 0;
-                root.pools.reserve(n_far);
-                for (size_t g = 0; g < n_far; ++g) {
-                    const auto *  members = view.data + g * kpool;
-                    const int64_t id      = add_pool(members);
-                    if (id >= 0) {
-                        root.pools.push_back(id);
+                const size_t n_far = view.n > n_recent ? view.n - n_recent : 0;
+                root.pools.reserve(n_far / kpool);
+                for (size_t j = 0; j < view.n;) {
+                    const int32_t pool = get_pool(view.data + j, view.n - j);
+                    if (pool < 0) {
+                        root.near.push_back(view.data[j++].second);
                         continue;
                     }
-                    for (uint32_t k = 0; k < kpool; ++k) {
-                        root.near.push_back(members[k].second);
+                    if (j + kpool > n_far) {
+                        for (uint32_t k = 0; k < kpool; ++k) {
+                            root.near.push_back(view.data[j + k].second);
+                        }
+                    } else {
+                        if (claim_epoch[pool] != epoch) {
+                            claim_epoch[pool] = epoch;
+                            claim_id[pool]    = res.pool_rows.size();
+                            res.pool_rows.push_back(n_raw + pool);
+                            for (uint32_t k = 0; k < kpool; ++k) {
+                                res.pool_idxs.push_back(view.data[j + k].second);
+                            }
+                        }
+                        root.pools.push_back(claim_id[pool]);
                     }
-                }
-                for (size_t j = n_far * kpool; j < view.n; ++j) {
-                    root.near.push_back(view.data[j].second);
+                    j += kpool;
                 }
                 root.pos_max = view.n > 0 ? view.data[view.n - 1].first : -1;
             }
@@ -246,38 +324,41 @@ llama_kv_qsa::plan llama_kv_qsa::plan_ubatch(const llama_kv_cache & kv,
         n_near = std::max(n_near, near.size());
     }
 
-    res.n_pool = GGML_PAD(std::max<uint32_t>(res.pool_rep.size(), 1), 256);
-    res.n_new  = qsa_pad_new(res.new_pools.size());
+    res.n_pool = GGML_PAD(std::max<uint32_t>(res.pool_rows.size(), 1), 256);
+    res.n_new  = qsa_pad_new(res.new_rows.size());
     res.n_near = GGML_PAD(n_near, 256);
 
-    // the padding computes a pool of the plan again. without pools it writes to row 0, which can hold a pool of another sequence
-    if (res.pool_rep.empty()) {
-        std::fill(pool_gens.begin(), pool_gens.begin() + kpool, 0);
+    // after the pools, which read other rows in the same graph
+    uint32_t n_try = n_raw;
+    res.raw_rows.reserve(n_tokens);
+    for (uint32_t c : ub_cells) {
+        res.raw_rows.push_back(add_raw(cells, c, n_try));
     }
 
     return res;
 }
 
 void llama_kv_qsa::commit(const plan & p) {
-    for (int32_t id : p.new_pools) {
-        const size_t rep = p.pool_rep[id];
-        for (uint32_t k = 0; k < kpool; ++k) {
-            const uint32_t c            = p.pool_idxs[(size_t) id * kpool + k];
-            pool_cells[rep * kpool + k] = c;
-            pool_gens[rep * kpool + k]  = cell_gen[c];
-        }
+    for (int32_t row : p.new_rows) {
+        pool_ready[row - n_raw] = 1;
     }
+    for (int32_t row : p.new_idxs) {
+        cell_raw[raw_cell[row]] = -1;
+        raw_cell[row]           = -1;
+    }
+    pool_pending.clear();
 }
 
 void llama_kv_qsa::set_input(const plan &           p,
                              const llama_kv_cache & kv,
                              const llama_ubatch &   ubatch,
                              bool                   causal,
-                             ggml_tensor *          pool_rep,
+                             ggml_tensor *          raw_rows,
+                             ggml_tensor *          pool_rows,
                              ggml_tensor *          pool_idxs,
                              ggml_tensor *          pool_mask,
                              ggml_tensor *          new_idxs,
-                             ggml_tensor *          new_rep,
+                             ggml_tensor *          new_rows,
                              ggml_tensor *          near_rows,
                              ggml_tensor *          near_mask) const {
     const auto &   cells    = kv.get_cells(0);
@@ -288,24 +369,23 @@ void llama_kv_qsa::set_input(const plan &           p,
     const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
 
     {
-        std::vector<int32_t> rep(p.pool_rep);
-        std::vector<int32_t> idx(p.pool_idxs);
-        rep.resize(p.n_pool, 0);
-        idx.resize((size_t) p.n_pool * kpool, 0);
-        ggml_backend_tensor_set(pool_rep, rep.data(), 0, ggml_nbytes(pool_rep));
-        ggml_backend_tensor_set(pool_idxs, idx.data(), 0, ggml_nbytes(pool_idxs));
-    }
+        // the padding reads and writes the scratch row
+        const int32_t scratch = n_raw + n_pools;
 
-    {
-        std::vector<int32_t> idx((size_t) p.n_new * kpool, 0);
-        std::vector<int64_t> rep(p.n_new, 0);
-        for (uint32_t i = 0; i < p.n_new && !p.pool_rep.empty(); ++i) {
-            const int32_t id = p.new_pools.empty() ? 0 : p.new_pools[i < p.new_pools.size() ? i : 0];
-            rep[i]           = p.pool_rep[id];
-            std::copy_n(p.pool_idxs.begin() + (size_t) id * kpool, kpool, idx.begin() + (size_t) i * kpool);
-        }
-        ggml_backend_tensor_set(new_idxs, idx.data(), 0, ggml_nbytes(new_idxs));
-        ggml_backend_tensor_set(new_rep, rep.data(), 0, ggml_nbytes(new_rep));
+        std::vector<int64_t> raw(p.raw_rows.begin(), p.raw_rows.end());
+        std::vector<int32_t> rows(p.pool_rows);
+        std::vector<int32_t> idxs(p.pool_idxs);
+        std::vector<int64_t> dst(p.new_rows.begin(), p.new_rows.end());
+        std::vector<int32_t> src(p.new_idxs);
+        rows.resize(p.n_pool, scratch);
+        idxs.resize((size_t) p.n_pool * kpool, 0);
+        dst.resize(p.n_new, scratch);
+        src.resize((size_t) p.n_new * kpool, scratch);
+        ggml_backend_tensor_set(raw_rows, raw.data(), 0, ggml_nbytes(raw_rows));
+        ggml_backend_tensor_set(pool_rows, rows.data(), 0, ggml_nbytes(pool_rows));
+        ggml_backend_tensor_set(pool_idxs, idxs.data(), 0, ggml_nbytes(pool_idxs));
+        ggml_backend_tensor_set(new_rows, dst.data(), 0, ggml_nbytes(new_rows));
+        ggml_backend_tensor_set(new_idxs, src.data(), 0, ggml_nbytes(new_idxs));
     }
 
     {
@@ -365,95 +445,109 @@ void llama_kv_qsa::set_input(const plan &           p,
     }
 }
 
-ggml_tensor * llama_kv_qsa::get_raw(ggml_context * ctx, int32_t il) const {
+ggml_tensor * llama_kv_qsa::get_keys(ggml_context * ctx, int32_t il) const {
     ggml_tensor * k = store->get_k_storage(il);
     return ggml_view_2d(ctx, k, n_embd, k->ne[1], k->nb[1], 0);
 }
 
-ggml_tensor * llama_kv_qsa::get_pooled(ggml_context * ctx, int32_t il) const {
-    ggml_tensor * k = store->get_k_storage(il);
-    return ggml_view_2d(ctx, k, n_embd, k->ne[1], k->nb[1], ggml_row_size(k->type, n_embd));
-}
-
-// call f(first cell, count) for each run of consecutive cells
-template <typename F> static void qsa_for_runs(const std::vector<uint32_t> & cells, F && f) {
-    for (size_t i0 = 0; i0 < cells.size();) {
+// call f(offset, size) for each run of consecutive rows
+template <typename F> static void qsa_for_runs(const ggml_tensor * k, const std::vector<uint32_t> & rows, F && f) {
+    for (size_t i0 = 0; i0 < rows.size();) {
         size_t i1 = i0 + 1;
-        while (i1 < cells.size() && cells[i1] == cells[i1 - 1] + 1) {
+        while (i1 < rows.size() && rows[i1] == rows[i1 - 1] + 1) {
             ++i1;
         }
-        f(cells[i0], i1 - i0);
+        f(rows[i0] * k->nb[1], (i1 - i0) * k->nb[1]);
         i0 = i1;
     }
 }
 
 void llama_kv_qsa::state_write(llama_io_write_i & io, const std::vector<uint32_t> & cells) const {
-    const uint32_t n_cells = cells.size();
-    const auto     layers  = store->get_layer_ids();
-    const uint32_t n_layer = layers.size();
+    const auto layers = store->get_layer_ids();
 
-    io.write(&n_cells, sizeof(n_cells));
-    io.write(&n_layer, sizeof(n_layer));
-
-    // the members of each valid pooled key as indices into cells, -1 if there is none
-    std::vector<int32_t> order(cell_gen.size(), -1);
-    for (uint32_t i = 0; i < n_cells; ++i) {
+    // the cells are saved as indices into cells
+    std::vector<int32_t> order(cell_raw.size(), -1);
+    for (size_t i = 0; i < cells.size(); ++i) {
         order[cells[i]] = i;
     }
-    std::vector<int32_t> members((size_t) n_cells * kpool, -1);
-    for (uint32_t i = 0; i < n_cells; ++i) {
-        const size_t rep   = (size_t) cells[i] * kpool;
-        bool         valid = true;
-        for (uint32_t k = 0; k < kpool; ++k) {
-            const uint32_t c = pool_cells[rep + k];
-            valid            = valid && pool_gens[rep + k] == cell_gen[c] && order[c] >= 0;
+
+    std::vector<uint32_t> members;
+    std::vector<uint32_t> raws;
+    std::vector<uint32_t> rows;
+    for (uint32_t c : cells) {
+        const int32_t pool = cell_pool[c];
+        if (pool < 0 || !pool_ready[pool] || pool_cells[(size_t) pool * kpool] != c) {
+            continue;
         }
-        for (uint32_t k = 0; k < kpool && valid; ++k) {
-            members[(size_t) i * kpool + k] = order[pool_cells[rep + k]];
+        const uint32_t * pc = pool_cells.data() + (size_t) pool * kpool;
+        if (std::all_of(pc, pc + kpool, [&](uint32_t m) { return order[m] >= 0; })) {
+            std::transform(pc, pc + kpool, std::back_inserter(members), [&](uint32_t m) { return order[m]; });
+            rows.push_back(n_raw + pool);
         }
     }
-    io.write(members.data(), members.size() * sizeof(int32_t));
+    for (uint32_t c : cells) {
+        if (cell_raw[c] >= 0) {
+            raws.push_back(order[c]);
+            rows.push_back(cell_raw[c]);
+        }
+    }
+
+    const uint32_t head[4] = { (uint32_t) cells.size(), (uint32_t) layers.size(), (uint32_t) (members.size() / kpool),
+                               (uint32_t) raws.size() };
+    io.write(head, sizeof(head));
+    io.write(members.data(), members.size() * sizeof(uint32_t));
+    io.write(raws.data(), raws.size() * sizeof(uint32_t));
 
     for (uint32_t il : layers) {
         ggml_tensor * k = store->get_k_storage(il);
-        qsa_for_runs(cells, [&](uint32_t first, size_t n) { io.write_tensor(k, first * k->nb[1], n * k->nb[1]); });
+        qsa_for_runs(k, rows, [&](size_t offset, size_t size) { io.write_tensor(k, offset, size); });
     }
 }
 
-void llama_kv_qsa::state_read(llama_io_read_i & io, const std::vector<uint32_t> & cells) {
+void llama_kv_qsa::state_read(llama_io_read_i & io, const llama_kv_cache & kv, const std::vector<uint32_t> & cells) {
     const auto layers = store->get_layer_ids();
 
-    uint32_t n_cells;
-    uint32_t n_layer;
-    io.read(&n_cells, sizeof(n_cells));
-    io.read(&n_layer, sizeof(n_layer));
-    if (n_cells != cells.size() || n_layer != layers.size()) {
+    drop_pending();
+    for (uint32_t c : cells) {
+        release_cell(c);
+    }
+
+    uint32_t head[4];
+    io.read(head, sizeof(head));
+    if (head[0] != cells.size() || head[1] != layers.size() || (uint64_t) head[2] * kpool > cells.size() ||
+        head[3] > cells.size()) {
         throw std::runtime_error("failed to restore the QSA index: the state has other cells or layers");
     }
 
-    std::vector<int32_t> members((size_t) n_cells * kpool);
-    io.read(members.data(), members.size() * sizeof(int32_t));
+    std::vector<uint32_t> members((size_t) head[2] * kpool);
+    std::vector<uint32_t> raws(head[3]);
+    io.read(members.data(), members.size() * sizeof(uint32_t));
+    io.read(raws.data(), raws.size() * sizeof(uint32_t));
 
-    for (uint32_t c : cells) {
-        if (++cell_gen[c] == 0) {
-            cell_gen[c] = 1;
+    // each cell has one key at most
+    std::vector<uint8_t> seen(cells.size(), 0);
+    for (auto * list : { &members, &raws }) {
+        for (uint32_t & i : *list) {
+            if (i >= cells.size() || seen[i]++) {
+                throw std::runtime_error("failed to restore the QSA index: invalid cell");
+            }
+            i = cells[i];
         }
-        std::fill_n(pool_gens.begin() + (size_t) c * kpool, kpool, 0);
+    }
+
+    std::vector<uint32_t> rows;
+    for (size_t i = 0; i < members.size(); i += kpool) {
+        const uint32_t pool = add_pool(members.data() + i);
+        pool_ready[pool]    = 1;
+        rows.push_back(n_raw + pool);
+    }
+    uint32_t n_try = n_raw;
+    for (uint32_t c : raws) {
+        rows.push_back(add_raw(kv.get_cells(0), c, n_try));
     }
 
     for (uint32_t il : layers) {
         ggml_tensor * k = store->get_k_storage(il);
-        qsa_for_runs(cells, [&](uint32_t first, size_t n) { io.read_tensor(k, first * k->nb[1], n * k->nb[1]); });
-    }
-
-    for (uint32_t i = 0; i < n_cells; ++i) {
-        for (uint32_t m = 0; m < kpool; ++m) {
-            const int32_t j = members[(size_t) i * kpool + m];
-            if (j < 0 || (uint32_t) j >= n_cells) {
-                break;
-            }
-            pool_cells[(size_t) cells[i] * kpool + m] = cells[j];
-            pool_gens[(size_t) cells[i] * kpool + m]  = cell_gen[cells[j]];
-        }
+        qsa_for_runs(k, rows, [&](size_t offset, size_t size) { io.read_tensor(k, offset, size); });
     }
 }

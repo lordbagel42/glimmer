@@ -102,7 +102,7 @@ public:
     llm_graph_input_qsa(const llama_kv_cache_iswa_context * mctx, bool causal) : mctx(mctx), causal(causal) {}
 
     void set_input(const llama_ubatch * ubatch) override {
-        mctx->set_input_qsa(*ubatch, causal, pool_rep, pool_idxs, pool_mask, new_idxs, new_rep, near_rows, near_mask);
+        mctx->set_input_qsa(*ubatch, causal, raw_rows, pool_rows, pool_idxs, pool_mask, new_idxs, new_rows, near_rows, near_mask);
     }
 
     bool can_reuse(const llm_graph_params & params) override {
@@ -114,17 +114,18 @@ public:
             n_tokens         == params.ubatch.n_tokens &&
             n_kv             == mctx->get_base()->get_n_kv() &&
             n_group          == plan->n_group &&
-            pool_rep->ne[0]  == plan->n_pool &&
-            new_rep->ne[0]   == plan->n_new &&
+            pool_rows->ne[0] == plan->n_pool &&
+            new_rows->ne[0]  == plan->n_new &&
             near_rows->ne[0] == plan->n_near &&
             causal           == params.cparams.causal_attn;
     }
 
-    ggml_tensor * pool_rep  = nullptr; // I32 [n_pool]            row of the pooled key
+    ggml_tensor * raw_rows  = nullptr; // I64 [n_tokens]          index row of the raw key
+    ggml_tensor * pool_rows = nullptr; // I32 [n_pool]            index row of the pooled key
     ggml_tensor * pool_idxs = nullptr; // I32 [kpool, n_pool]     cells of the pool
     ggml_tensor * pool_mask = nullptr; // F16 [n_pool, n_tokens]
-    ggml_tensor * new_idxs  = nullptr; // I32 [kpool*n_new]       cells of the pools to compute
-    ggml_tensor * new_rep   = nullptr; // I64 [n_new]
+    ggml_tensor * new_idxs  = nullptr; // I32 [kpool*n_new]       index rows of the raw keys of the pools to compute
+    ggml_tensor * new_rows  = nullptr; // I64 [n_new]             index rows of these pools
     ggml_tensor * near_rows = nullptr; // I32 [n_near, n_lists]
     ggml_tensor * near_mask = nullptr; // F16 [n_near, n_lists*n_group]
 
@@ -150,14 +151,15 @@ llama_model_muse_glimmer::llm_graph_input_qsa * llama_model_muse_glimmer::graph:
 
     auto inp = std::make_unique<llm_graph_input_qsa>(mctx_cur, cparams.causal_attn);
 
-    inp->pool_rep  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, plan.n_pool);
+    inp->raw_rows  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+    inp->pool_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, plan.n_pool);
     inp->pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, plan.n_pool);
     inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, plan.n_pool, n_tokens);
     inp->new_idxs  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*plan.n_new);
-    inp->new_rep   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, plan.n_new);
+    inp->new_rows  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, plan.n_new);
     inp->near_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, plan.n_near, n_lists);
     inp->near_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, plan.n_near, n_lists*plan.n_group);
-    for (ggml_tensor * t : { inp->pool_rep, inp->pool_idxs, inp->pool_mask, inp->new_idxs, inp->new_rep, inp->near_rows, inp->near_mask }) {
+    for (ggml_tensor * t : { inp->raw_rows, inp->pool_rows, inp->pool_idxs, inp->pool_mask, inp->new_idxs, inp->new_rows, inp->near_rows, inp->near_mask }) {
         ggml_set_input(t);
     }
 
@@ -183,19 +185,19 @@ ggml_tensor * llama_model_muse_glimmer::graph::build_attn_qsa(
     const int64_t n_embd_idx = hparams.indexer_head_size;
     const int64_t n_head_idx = hparams.indexer_n_head;
     const int64_t kpool      = hparams.indexer_kpool;
-    const int64_t n_pool     = inp->pool_rep->ne[0];
-    const int64_t n_new      = inp->new_rep->ne[0];
+    const int64_t n_pool     = inp->pool_rows->ne[0];
+    const int64_t n_new      = inp->new_rows->ne[0];
     const int64_t n_group    = inp->n_group;
     const int64_t n_lists    = inp->near_rows->ne[1];
 
     // store the raw keys of the ubatch. no pool of this ubatch reads them
-    ggml_tensor * raw   = qsa->get_raw(ctx0, il);
+    ggml_tensor * keys  = qsa->get_keys(ctx0, il);
     ggml_tensor * k_raw = build_lora_mm(layer.index_k_proj, cur);
     cb(k_raw, "indexer_k_raw", il);
-    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, raw, k_raw, inp_attn->get_k_idxs()));
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, keys, k_raw, inp->raw_rows));
 
     // a pooled key is the normed mean of the raw keys
-    ggml_tensor * rows = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, raw, inp->new_idxs), n_embd_idx, kpool, n_new);
+    ggml_tensor * rows = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, keys, inp->new_idxs), n_embd_idx, kpool, n_new);
     ggml_tensor * k_new = nullptr;
     for (int64_t i = 0; i < kpool; ++i) {
         ggml_tensor * member = ggml_view_2d(ctx0, rows, n_embd_idx, n_new, rows->nb[2], i*rows->nb[1]);
@@ -205,10 +207,9 @@ ggml_tensor * llama_model_muse_glimmer::graph::build_attn_qsa(
     k_new = build_norm(k_new, layer.index_k_norm, nullptr, LLM_NORM_RMS, il);
     cb(k_new, "indexer_k_new", il);
 
-    ggml_tensor * pooled = qsa->get_pooled(ctx0, il);
-    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, pooled, k_new, inp->new_rep));
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, keys, k_new, inp->new_rows));
 
-    ggml_tensor * k = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, pooled, inp->pool_rep), n_embd_idx, 1, n_pool);
+    ggml_tensor * k = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, keys, inp->pool_rows), n_embd_idx, 1, n_pool);
     cb(k, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(layer.index_q_proj, cur);

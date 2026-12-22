@@ -157,8 +157,8 @@ public:
     const llama_kv_qsa::plan * get_qsa_plan() const { return qsa_plan.get(); }
 
     void set_input_qsa(const llama_ubatch & ubatch, bool causal,
-            ggml_tensor * pool_rep, ggml_tensor * pool_idxs, ggml_tensor * pool_mask,
-            ggml_tensor * new_idxs, ggml_tensor * new_rep,
+            ggml_tensor * raw_rows, ggml_tensor * pool_rows, ggml_tensor * pool_idxs, ggml_tensor * pool_mask,
+            ggml_tensor * new_idxs, ggml_tensor * new_rows,
             ggml_tensor * near_rows, ggml_tensor * near_mask) const;
 
 private:

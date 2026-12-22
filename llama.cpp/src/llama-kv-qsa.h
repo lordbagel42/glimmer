@@ -16,8 +16,11 @@
 // the cells of the ubatch and an incomplete last pool are always recent, so a pool only holds cells of earlier ubatches: tokens that are
 // removed again (rejected drafts) are never pooled, and all draft branches of a sequence share its pools
 //
-// the index has one row per cell: raw indexer key | pooled key. the pooled key is stored in the row of one member of the pool, together with
-// the members and the write count of their cells. a pool is computed again when these do not match, so sequence edits need no tracking
+// the index is one table of keys: a few raw keys | one pooled key per kpool cells | one scratch row
+//
+// a cell needs its raw key only until its pool is computed, then the row is free again. a cell belongs to at most one pool, so the pools always fit.
+// a write to a cell drops its pool. the other cells of that pool, and those of a pool that a sequence has only in part, have no raw key any more and
+// are recent cells from then on. each truncation or split of a sequence costs at most kpool - 1 such cells
 class llama_kv_qsa {
   public:
     using slot_info = llama_kv_cache::slot_info;
@@ -30,9 +33,11 @@ class llama_kv_qsa {
         uint32_t n_near  = 0;
         uint32_t n_group = 0;            // tokens that share one list of cells
 
-        std::vector<int32_t> pool_rep;   // [n_pool]        cell that stores the pooled key
+        std::vector<int32_t> pool_rows;  // [n_pool]        index row of the pooled key
         std::vector<int32_t> pool_idxs;  // [kpool*n_pool] cells of the pool
-        std::vector<int32_t> new_pools;  // pools to compute in this ubatch
+        std::vector<int32_t> raw_rows;   // [n_tokens]      index row for the raw key of the token
+        std::vector<int32_t> new_rows;   // index rows of the pools to compute in this ubatch
+        std::vector<int32_t> new_idxs;   // [kpool*new_rows.size()] index rows of their raw keys
 
         // the cells before the ubatch of one or more sequences of the ubatch
         struct root {
@@ -59,6 +64,7 @@ class llama_kv_qsa {
                  bool                                    offload,
                  uint32_t                                kv_size,
                  uint32_t                                n_seq_max,
+                 uint32_t                                n_ubatch,
                  const llama_kv_cache::layer_filter_cb & filter);
 
     // false if the model has no indexer or GLIMMER_QSA=0
@@ -83,21 +89,21 @@ class llama_kv_qsa {
                    const llama_kv_cache & kv,
                    const llama_ubatch &   ubatch,
                    bool                   causal,
-                   ggml_tensor *          pool_rep,
+                   ggml_tensor *          raw_rows,
+                   ggml_tensor *          pool_rows,
                    ggml_tensor *          pool_idxs,
                    ggml_tensor *          pool_mask,
                    ggml_tensor *          new_idxs,
-                   ggml_tensor *          new_rep,
+                   ggml_tensor *          new_rows,
                    ggml_tensor *          near_rows,
                    ggml_tensor *          near_mask) const;
 
-    // views of the raw and the pooled keys, [n_embd, kv_size]
-    ggml_tensor * get_raw(ggml_context * ctx, int32_t il) const;
-    ggml_tensor * get_pooled(ggml_context * ctx, int32_t il) const;
+    // the keys, [n_embd, n_rows]
+    ggml_tensor * get_keys(ggml_context * ctx, int32_t il) const;
 
     // cells: the cells of the restored sequence, in the order in which state_write saw them
     void state_write(llama_io_write_i & io, const std::vector<uint32_t> & cells) const;
-    void state_read(llama_io_read_i & io, const std::vector<uint32_t> & cells);
+    void state_read(llama_io_read_i & io, const llama_kv_cache & kv, const std::vector<uint32_t> & cells);
 
   private:
     llama_hparams hparams;  // the shape of the index rows, store keeps a reference
@@ -110,13 +116,31 @@ class llama_kv_qsa {
 
     std::unique_ptr<llama_kv_cache> store;  // only the tensors are used, the cells are those of the attention cache
 
-    std::vector<uint32_t> cell_gen;         // [kv_size]       write count of the cell
-    std::vector<uint32_t> pool_cells;       // [kv_size*kpool] members of the pooled key in the row of the cell
-    std::vector<uint32_t> pool_gens;        // [kv_size*kpool] their write counts, 0 if there is no valid pooled key
+    uint32_t n_raw;                         // rows of raw keys
+    uint32_t n_pools;                       // rows of pooled keys, they start at n_raw
+    uint32_t raw_head = 0;                  // where the search for a free raw row starts
+
+    std::vector<int32_t>  cell_raw;         // [kv_size]       row of the raw key, -1 if there is none
+    std::vector<int32_t>  raw_cell;         // [n_raw]         the inverse
+    std::vector<int32_t>  cell_pool;        // [kv_size]       pool of the cell, -1 if there is none
+    std::vector<uint32_t> pool_cells;       // [n_pools*kpool] in the order of the sequence
+    std::vector<uint8_t>  pool_ready;       // [n_pools]       the pooled key was computed
+    std::vector<uint32_t> pool_free;
+    std::vector<uint32_t> pool_pending;     // pools of the last plan, until commit()
+
+    void reset();
+    void free_pool(uint32_t pool);
+    void release_cell(uint32_t c);
+    void drop_pending();
+
+    uint32_t add_pool(const uint32_t * members);
+
+    // the row for the raw key of the cell, or the scratch row if all rows are in use. n_try: the rows that the caller can still look at
+    uint32_t add_raw(const llama_kv_cells & cells, uint32_t c, uint32_t & n_try);
 
     // scratch of plan_ubatch, valid for the cells where the epoch matches
     uint32_t              epoch = 0;
     std::vector<uint32_t> ub_epoch;     // the cell belongs to the ubatch
-    std::vector<uint32_t> claim_epoch;  // the row of the cell holds a pool of the plan
-    std::vector<uint32_t> claim_pool;
+    std::vector<uint32_t> claim_epoch;  // [n_pools] the pool is in the plan
+    std::vector<uint32_t> claim_id;     // [n_pools] and has this index there
 };

@@ -123,7 +123,7 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             return;
         }
 
-        qsa = std::make_unique<llama_kv_qsa>(model, no_alloc, offload, size_base, n_seq_max,
+        qsa = std::make_unique<llama_kv_qsa>(model, no_alloc, offload, size_base, n_seq_max, n_ubatch,
                 [&](int32_t il) { return filter_base(il) && hparams.dsv4_compress_ratios[il] > 0; });
     }
 }
@@ -315,7 +315,7 @@ void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         llama_kv_cache::slot_info_vec_t sinfos;
         kv_base->state_read_sinfo(io, seq_id, flags, &sinfos, nullptr);
         kv_swa ->state_read(io, seq_id, flags);
-        qsa->state_read(io, sinfos[0].empty() ? std::vector<uint32_t>() : sinfos[0].idxs[0]);
+        qsa->state_read(io, *kv_base, sinfos[0].empty() ? std::vector<uint32_t>() : sinfos[0].idxs[0]);
     } catch (...) {
         kv_base->state_clear(seq_id);
         kv_swa ->state_clear(seq_id);
@@ -432,10 +432,10 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
 }
 
 void llama_kv_cache_iswa_context::set_input_qsa(const llama_ubatch & ubatch, bool causal,
-        ggml_tensor * pool_rep, ggml_tensor * pool_idxs, ggml_tensor * pool_mask,
-        ggml_tensor * new_idxs, ggml_tensor * new_rep,
+        ggml_tensor * raw_rows, ggml_tensor * pool_rows, ggml_tensor * pool_idxs, ggml_tensor * pool_mask,
+        ggml_tensor * new_idxs, ggml_tensor * new_rows,
         ggml_tensor * near_rows, ggml_tensor * near_mask) const {
     GGML_ASSERT(qsa_plan);
 
-    qsa->set_input(*qsa_plan, *kv_base, ubatch, causal, pool_rep, pool_idxs, pool_mask, new_idxs, new_rep, near_rows, near_mask);
+    qsa->set_input(*qsa_plan, *kv_base, ubatch, causal, raw_rows, pool_rows, pool_idxs, pool_mask, new_idxs, new_rows, near_rows, near_mask);
 }
