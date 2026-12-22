@@ -7079,7 +7079,8 @@ struct glimmer_persistent_turn {
     int pass_tokens = GLIMMER_PERSISTENT_PASS_TOKENS;
     int pass = 0;
     int generated = 0;
-    int input_tokens = 0;
+    int input_tokens = 0;       // prompt of the last pass; clients read it as the context size
+    int total_input_tokens = 0; // prompts of all passes
     bool stream = true;
     bool include_usage = false;
     bool sent_intro = false;
@@ -7162,6 +7163,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
     const std::string last_role = last.is_object() ? last.value("role", "") : "";
     if (last_role != "user" && last_role != "tool") {
         fail("Persistent mode expects a last user or tool message");
+        out["total_prompt_tokens"] = total_input_tokens;
         return res;
     }
     const int pass_tokens = body.value("max_completion_tokens", body.value("max_tokens", GLIMMER_PERSISTENT_PASS_TOKENS));
@@ -7420,7 +7422,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                 return terminate("answer_size_limit", "length");
             }
             turn->generated += final->n_decoded;
-            turn->input_tokens += final->n_prompt_tokens;
+            turn->input_tokens = final->n_prompt_tokens;
+            turn->total_input_tokens += final->n_prompt_tokens;
             const bool limited = final->truncated || (final->stop != STOP_TYPE_EOS && final->stop != STOP_TYPE_WORD);
             turn->reader.reset();
             if (!text.empty()) {
