@@ -1,6 +1,8 @@
 #include "speculative.h"
 
 #include "common.h"
+#include "draft-scorer.h"
+#include "draft-vocab.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -16,6 +18,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -214,6 +217,9 @@ struct common_speculative_impl {
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
+
+    // (optional) learn from the target distributions after the nodes of the last tree
+    virtual void learn(llama_seq_id /*seq_id*/, const std::vector<common_spec_tree_target> & /*targets*/) {}
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
@@ -1783,6 +1789,23 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::vector<int32_t>>       suffix_last_prop;
     std::vector<size_t>                     suffix_last_hist_len;
 
+    // optional: keeps the reduced LM head filled with the tokens in use
+    std::unique_ptr<common_draft_vocab> vocab;
+    std::vector<size_t>                 vocab_n_seen; // tokens of each sequence that vocab knows
+
+    // optional: learns the probability of the candidates from the target
+    struct scored_node {
+        common_draft_scorer::context ctx;
+        int32_t row    = -1; // lattice row with the candidates for the next token, -1 if none
+        int32_t cand_k = 0;  // which candidate of the row before it this node is
+    };
+    struct scored_tree {
+        std::vector<float>       lattice; // rows of n_cand ids and n_cand x n_cand scores
+        std::vector<scored_node> nodes;
+    };
+    std::unique_ptr<common_draft_scorer> scorer;
+    std::vector<scored_tree>             scored; // last tree of each sequence
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
@@ -1818,6 +1841,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             LOG_INF("%s: SuffixDrafter v5 enabled (n_seq=%u, digit0=%d, JSON/diff ShadowSAM=on)\n", __func__, n_seq, d0);
         }
 
+        if (!this->params.vocab_rows.empty()) {
+            const llama_model * model_dft = llama_get_model(this->params.ctx_dft);
+            const auto heads = llama_quant_get_tensors(model_dft, "output.weight");
+            const auto maps  = llama_quant_get_tensors(model_dft, "d2t");
+            if (heads.size() != 1 || maps.size() != 1) {
+                throw std::runtime_error("--spec-draft-vocab-rows needs a draft model with one reduced LM head");
+            }
+            vocab = std::make_unique<common_draft_vocab>(heads[0], maps[0], this->params.vocab_rows, learn_file("vocab.bin"));
+            vocab_n_seen.assign(n_seq, 0);
+        }
+        if (!this->params.learn_dir.empty()) {
+            scorer = std::make_unique<common_draft_scorer>(selector_top_k, learn_file("scorer.bin"));
+            scored.resize(n_seq);
+        }
+
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
             /* .n_draft_max      = */ block_size - 1,
@@ -1827,10 +1865,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         });
     }
 
+    std::string learn_file(const char * name) const {
+        if (params.learn_dir.empty()) {
+            return "";
+        }
+        std::filesystem::create_directories(params.learn_dir);
+        return (std::filesystem::path(params.learn_dir) / name).string();
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            if (vocab) {
+                vocab->see_prompt(prompt.data(), prompt.size());
+                vocab_n_seen[seq_id] = prompt.size();
+            }
+            // the start of a request hides the few milliseconds that a write takes
+            if (vocab && vocab->n_unsaved >= 4096) {
+                vocab->save();
+            }
+            if (scorer && scorer->n_unsaved >= 65536) {
+                scorer->save();
+            }
             if (use_suffix_drafter) {
                 auto & sd = suffix_drafters[seq_id];
                 sd.reset();
@@ -1880,6 +1937,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
 
             common_sampler_reset(smpls[seq_id].get());
+            if (scorer) {
+                scored[seq_id].nodes.clear();
+            }
 
             const int32_t n = (int32_t) dp.pos0;
 
@@ -1889,6 +1949,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             if (trim_blk && dp.result_tree != nullptr && dp.tree_max_nodes > 1) {
                 // Tree of size M has max depth <= M-1, so DFlash2 only needs M tokens (cuts multi-slot draft compute 50-62%)
                 n_block_tokens = std::min<int32_t>(n_block_tokens, dp.tree_max_nodes);
+            }
+
+            if (vocab && dp.prompt) {
+                size_t & n_seen = vocab_n_seen[seq_id];
+                if (n_seen < dp.prompt->size()) {
+                    vocab->see_output(dp.prompt->data() + n_seen, dp.prompt->size() - n_seen);
+                }
+                if (n_seen <= dp.prompt->size()) {
+                    vocab->see_output(&dp.id_last, 1);
+                }
+                n_seen = dp.prompt->size() + 1;
             }
 
             // Sync SuffixDrafter v5 incrementally and check for exact suffix / JSON-shadow / diff-shadow / numeric match
@@ -2005,6 +2076,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
 
+        if (vocab && vocab->has_pending()) {
+            llama_synchronize(ctx_dft);
+            vocab->apply();
+        }
+
         // decode all sequence's noise block in a single batch
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
@@ -2054,6 +2130,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 // Node 0: root anchor token (id_last) at depth 0
                 tree.push_back({ dp.id_last, -1, 0, 0, {}, {} });
                 std::vector<int32_t> node_cand_k = { 0 };
+                std::vector<scored_node> nodes;
+                if (scorer) {
+                    nodes.resize(tree_max_nodes);
+                }
                 int32_t n_branches = 1;
 
                 struct cand_entry {
@@ -2073,6 +2153,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                     const float * row    = lattice + (size_t) (beg + pos) * n_embd_dec;
                     const float * scores = row + top_k + (size_t) node_cand_k[u] * top_k;
+                    const llama_token t1 = tree[u].token;
+                    const llama_token t0 = tree[u].parent >= 0 ? tree[tree[u].parent].token : p_end > 0 ? (*ptoks)[p_end - 1] : LLAMA_TOKEN_NULL;
                     const float   s_max  = *std::max_element(scores, scores + top_k);
                     float sum = 0.0f;
                     float probs_local[32];
@@ -2102,8 +2184,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                     const int32_t p_search_end = p_end - 32;
                     if (ng_match1 == LLAMA_TOKEN_NULL && ng_boost > 1.0 && ptoks && p_search_end >= p_beg + 2) {
-                        const llama_token t1 = tree[u].token;
-                        const llama_token t0 = (tree[u].parent >= 0) ? tree[tree[u].parent].token : (*ptoks)[p_end - 1];
                         for (int32_t i = p_search_end; i >= p_beg + 1; --i) {
                             if ((*ptoks)[i] == t1 && (*ptoks)[i - 1] == t0) {
                                 ng_match1 = (*ptoks)[i + 1];
@@ -2122,8 +2202,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                     int32_t idx[32];
                     double eff_prob[32];
+                    if (scorer) {
+                        auto & node = nodes[u];
+                        node.ctx    = { tree[u].depth, t0, t1, ng_match1, ng_match2, dp.temp };
+                        node.row    = pos;
+                        node.cand_k = node_cand_k[u];
+                        scorer->predict(node.ctx, row, scores, probs_local);
+                    }
                     for (int32_t k = 0; k < top_k; ++k) {
                         idx[k] = k;
+                        if (scorer) {
+                            eff_prob[k] = probs_local[k];
+                            continue;
+                        }
                         double p = (double) (probs_local[k] / sum);
                         const llama_token tk = (llama_token) row[k];
                         if (tk == ng_match1) {
@@ -2183,6 +2274,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     node_cand_k.push_back(cur.cand_k);
                     tree[cur.parent].children.push_back(u);
                     push_children(u, cur.prob);
+                }
+
+                if (scorer) {
+                    auto & st = scored[seq_id];
+                    const size_t n_row = (size_t) top_k * (top_k + 1);
+                    st.nodes = std::move(nodes);
+                    st.nodes.resize(tree.size());
+                    st.lattice.resize(n_block_tokens * n_row);
+                    for (int32_t i = 1; i < n_block_tokens; ++i) {
+                        std::copy_n(lattice + (size_t) (beg + i) * n_embd_dec, n_row, st.lattice.data() + i * n_row);
+                    }
                 }
 
                 // Propagate seq_ids bottom-up so FlashAttention enforces the exact tree causal mask
@@ -2306,6 +2408,30 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
             }
         }
+    }
+
+    void learn(llama_seq_id seq_id, const std::vector<common_spec_tree_target> & targets) override {
+        if (!scorer) {
+            return;
+        }
+        auto & st = scored[seq_id];
+
+        const size_t n_row = (size_t) selector_top_k * (selector_top_k + 1);
+
+        // tree nodes past st.nodes were copied from the history
+        std::vector<float> y(selector_top_k);
+        for (size_t u = 0; u < st.nodes.size() && u < targets.size(); ++u) {
+            const auto & node = st.nodes[u];
+            if (node.row < 0 || targets[u].weight <= 0.0f) {
+                continue;
+            }
+            const float * row = st.lattice.data() + node.row * n_row;
+            for (int32_t k = 0; k < selector_top_k; ++k) {
+                y[k] = targets[u].prob_of((llama_token) row[k]);
+            }
+            scorer->learn(node.ctx, row, row + selector_top_k * (1 + node.cand_k), y.data(), targets[u].weight);
+        }
+        st.nodes.clear();
     }
 };
 
@@ -4207,6 +4333,22 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id seq_id, u
         if (impl_other.get() != impl) {
             impl_other->accept(seq_id, n_accepted, true);
         }
+    }
+}
+
+float common_spec_tree_target::prob_of(llama_token id) const {
+    for (const auto & cand : cands) {
+        if (cand.id == id) {
+            return cand.p;
+        }
+    }
+    return 0.0f;
+}
+
+void common_speculative_learn(common_speculative * spec, llama_seq_id seq_id, const std::vector<common_spec_tree_target> & targets) {
+    common_speculative_impl * impl = spec->impl_last[seq_id];
+    if (impl != nullptr) {
+        impl->learn(seq_id, targets);
     }
 }
 

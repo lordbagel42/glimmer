@@ -102,6 +102,11 @@ llama-server -m target.gguf -md DFlash2.gguf \
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+With a speculative tree (`DFLASH2_TREE_MAX_NODES`), the draft can learn while it runs:
+
+- `--spec-draft-learn DIR` trains a small model on the target distribution after every verified token. It corrects the probabilities of the candidates, which decide the shape of the tree. The weights stay in `DIR`.
+- `--spec-draft-vocab-rows FNAME` is for drafts with a reduced LM head. `FNAME` is the same draft with more head rows. The rows of tokens that appear in a prompt or in the output replace the rows of the least used tokens.
+
 See:
 
 - #27816, #30663

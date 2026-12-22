@@ -4432,6 +4432,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
     add_opt(common_arg(
+        {"--spec-draft-vocab-rows"}, "FNAME",
+        "GGUF draft with the same LM head format and more tokens: draft-dflash2 replaces unused head rows with the rows of the tokens in use",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.vocab_rows = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_VOCAB_ROWS"));
+    add_opt(common_arg(
+        {"--spec-draft-learn"}, "DIR",
+        "draft-dflash2 learns which draft tokens the target accepts, and keeps what it learned in this directory between runs",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.learn_dir = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_LEARN"));
+    add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",

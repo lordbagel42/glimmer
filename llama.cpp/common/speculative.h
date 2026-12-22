@@ -63,6 +63,14 @@ struct common_spec_tree_node {
     bool lossless_only = false; // true for history/suffix-copied nodes: never accept via fuzzy FSD
 };
 
+// target distribution after a node of a speculative tree
+struct common_spec_tree_target {
+    std::vector<llama_token_data> cands;
+    float weight = 0.0f; // probability that the target gets to this node, 0 if the distribution is not known
+
+    float prob_of(llama_token id) const;
+};
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -106,6 +114,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
+
+// lets the draft of seq_id learn from the target distributions after the nodes of the tree that it returned last
+// call it before common_speculative_accept
+void common_speculative_learn(common_speculative * spec, llama_seq_id seq_id, const std::vector<common_spec_tree_target> & targets);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);

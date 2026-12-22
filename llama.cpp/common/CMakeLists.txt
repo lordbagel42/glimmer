@@ -78,6 +78,10 @@ add_library(${TARGET}
     debug.h
     download.cpp
     download.h
+    draft-scorer.cpp
+    draft-scorer.h
+    draft-vocab.cpp
+    draft-vocab.h
     fit.cpp
     fit.h
     file-lock.cpp

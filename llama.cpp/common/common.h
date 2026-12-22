@@ -358,6 +358,9 @@ struct common_params_speculative_draft {
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
 
+    std::string vocab_rows; // GGUF draft with more LM head rows, draft-dflash2 swaps in the rows of the tokens in use
+    std::string learn_dir;  // draft-dflash2 learns from the target distributions and keeps what it learned here
+
     common_params_model mparams;
 
     llama_context * ctx_tgt = nullptr;

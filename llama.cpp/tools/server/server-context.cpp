@@ -5751,6 +5751,23 @@ private:
                 slot.spec_tree.clear();
                 const llama_pos pos0 = slot.spec_tree_pos0;
 
+                const bool learn = !params_base.speculative.draft.learn_dir.empty();
+                std::vector<common_spec_tree_target> targets(learn ? tree.size() : 0);
+                // with backend sampling the distribution of every node is known, also on the paths that are not taken
+                for (size_t i = 0; i < targets.size(); ++i) {
+                    const float       * probs = llama_get_sampled_probs_ith(slot.ctx_tgt, spec_i_batch[i]);
+                    const llama_token * ids   = llama_get_sampled_candidates_ith(slot.ctx_tgt, spec_i_batch[i]);
+                    if (!probs || !ids) {
+                        break;
+                    }
+                    const auto * parent = i > 0 ? &targets[tree[i].parent] : nullptr;
+                    targets[i].weight = parent ? parent->weight * parent->prob_of(tree[i].token) : 1.0f;
+                    const uint32_t n_cand = llama_get_sampled_probs_count_ith(slot.ctx_tgt, spec_i_batch[i]);
+                    for (uint32_t k = 0; k < n_cand; ++k) {
+                        targets[i].cands.push_back({ ids[k], 0.0f, probs[k] });
+                    }
+                }
+
                 std::vector<llama_token> accepted;
                 std::vector<int32_t>     win_nodes = { 0 };
                 int32_t u = 0;
@@ -6415,6 +6432,12 @@ private:
                     const auto * vocab = llama_model_get_vocab(llama_get_model(slot.ctx_tgt));
                     while (true) {
                         const llama_token tok = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[u]);
+                        if (learn && targets[u].weight == 0.0f) {
+                            // CPU sampling only gives the distributions on the path taken, the target did get here
+                            const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
+                            targets[u].cands.assign(cur_p->data, cur_p->data + cur_p->size);
+                            targets[u].weight = 1.0f;
+                        }
                         common_sampler_accept(slot.smpl.get(), tok, true);
                         accepted.push_back(tok);
 
@@ -6435,6 +6458,10 @@ private:
                         win_nodes.push_back(matched_child);
                         u = matched_child;
                     }
+                }
+
+                if (learn) {
+                    common_speculative_learn(spec.get(), slot.id, targets);
                 }
 
                 // Commit winning branch KV cells into slot.id and clean up ONLY temp branch seqs
