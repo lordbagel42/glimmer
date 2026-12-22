@@ -28,7 +28,7 @@ if stale; then
   fi
   if stale; then
     command -v "${BLOOD_CC:-clang}" >/dev/null || { echo 'Blood needs Clang 16 or newer: sudo apt-get install clang' >&2; exit 1; }
-    (cd "$root/tools" && "$blood/blood" build -o "$bin.new" >&2)
+    (cd "$root/tools" && "$blood/blood" pkg fetch >&2 && "$blood/blood" build -o "$bin.new" >&2)
     mv "$bin.new" "$bin"
   fi
   exec 9>&-
