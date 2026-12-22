@@ -1,4 +1,10 @@
 {
+  "cuda": {
+    "doing": "Write an int8 tensor-core FlashAttention kernel for prompt reading with quantized KV",
+    "expires": "2026-12-22T23:14:19+00:00",
+    "owner": "https://ampcode.com/threads/T-01a29ab4-31b6-752c-945c-5749721e6f1f",
+    "since": "2026-12-22T19:14:19+00:00"
+  },
   "legion": {
     "doing": "Last A/B of the learning drafter on unseen prompts, then deployment",
     "expires": "2026-12-22T19:57:33+00:00",
