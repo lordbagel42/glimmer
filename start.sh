@@ -33,6 +33,10 @@ WAIT_GPU="${WAIT_GPU:-0}"
 
 MODEL="${MODEL:-models/Muse-Glimmer-1.5-30B-Uncensored-IQ2_S-fd15-imat-fused.gguf}"
 DRAFT="${DRAFT:-models/dflash-Muse-Glimmer-1.5-30B-iq2ffn-q3k-q4sel-fr80k.gguf}"
+# The drafter learns from every verified token: it swaps the head rows of the tokens in use in from DRAFT_VOCAB_ROWS and
+# corrects its candidate probabilities. What it learned stays in DRAFT_LEARN. Set DRAFT_LEARN= to turn this off.
+DRAFT_LEARN="${DRAFT_LEARN-.draft-learn}"
+DRAFT_VOCAB_ROWS="${DRAFT_VOCAB_ROWS:-models/dflash-Muse-Glimmer-1.5-30B-iq2ffn-q3k-q4sel-fr120k.gguf}"
 MMPROJ_CPU="models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"
 MMPROJ_GPU="models/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf"
 BIN="llama.cpp/build/bin/llama-server"
@@ -44,6 +48,12 @@ SPEC_BASE=(
   --spec-draft-ngl 99
   --spec-draft-sampling "$DRAFT_SAMPLING"
 )
+if [ -n "$DRAFT_LEARN" ]; then
+  SPEC_BASE+=(--spec-draft-learn "$DRAFT_LEARN")
+  if [ -f "$DRAFT_VOCAB_ROWS" ]; then
+    SPEC_BASE+=(--spec-draft-vocab-rows "$DRAFT_VOCAB_ROWS")
+  fi
+fi
 
 case "$VISION" in
   cpu)

@@ -3,6 +3,7 @@
 /build/
 /models
 /.kv-cache/
+/.draft-learn/
 /service.env*
 /server.pid
 *.log

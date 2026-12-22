@@ -58,6 +58,8 @@ KL divergence against the `Q8_0` model on wikitext-2 (4 x 512-token chunks, CPU)
 | **+ `ffn_down` `IQ3_S` on 9 more layers (live)** | 8,144 MiB | **0.335** | **1.30x** | **79.7%** |
 | + `attn_qkv` `IQ3_S` on all 52 layers (does not fit) | 8,376 MiB | 0.320 | 1.29x | 79.2% |
 
+**The drafter learns while it runs** (`--spec-draft-learn`, `--spec-draft-vocab-rows`). The 80K head is only a start: every token of a prompt or of the output that has no head row gets one from the `fr120k` file and replaces the least used row. A small online model also learns from the target probabilities which candidates the target takes, and that decides the shape of the 16-node tree. The learned state is in `.draft-learn/`. Delete the directory to start again.
+
 The extra 160 MiB is paid for by the 80K drafter head (`-120 MiB`) and `-b 512` (`-65 MiB`), so 256K context, 4 slots and DFlash2 are unchanged.
 
 ## Why these choices
@@ -94,6 +96,7 @@ VISION=off ./start.sh                  # text only, same fast DFlash2 tree path
 VISION=cpu ./start.sh                  # default: Q8_0 vision on 24 CPU threads, DFlash2 tree on GPU
 VISION=gpu ./start.sh                  # Q4_K_M vision on GPU, no DFlash2
 DFLASH2_TREE_MAX_NODES=0 ./start.sh    # disable speculative tree (linear DFlash2)
+DRAFT_LEARN= ./start.sh                # fixed drafter that does not learn
 KV_GLOBAL=q4_1 ./start.sh              # slightly higher global KV precision
 IMAGE_MAX_TOKENS=256 ./start.sh        # faster CPU vision at lower detail
 ```
