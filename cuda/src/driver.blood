@@ -1,0 +1,143 @@
+/// Loads and runs kernels on the first NVIDIA GPU through `libcuda`.
+namespace cuda
+
+pub extern service Driver {
+    fn init(flags: u32) -> i32 = "cuInit"
+    fn device_get(mut device: i32, ordinal: i32) -> i32 = "cuDeviceGet"
+    fn context_retain(mut context: u64, device: i32) -> i32 = "cuDevicePrimaryCtxRetain"
+    fn context_set(context: u64) -> i32 = "cuCtxSetCurrent"
+    fn module_load(mut module: u64, image: std.ffi.CStr) -> i32 = "cuModuleLoadData"
+    fn module_function(mut function: u64, module: u64, name: std.ffi.CStr) -> i32 = "cuModuleGetFunction"
+    fn alloc(mut at: u64, bytes: u64) -> i32 = "cuMemAlloc_v2"
+    fn free(at: u64) -> i32 = "cuMemFree_v2"
+    fn alloc_host(mut at: u64, bytes: u64) -> i32 = "cuMemAllocHost_v2"
+    fn write_host(to: u64, @ptr from: [u64], bytes: u64) -> u64 = "memcpy"
+    fn upload_i8(to: u64, @ptr from: [i8], bytes: u64) -> i32 = "cuMemcpyHtoD_v2"
+    fn upload_i32(to: u64, @ptr from: [i32], bytes: u64) -> i32 = "cuMemcpyHtoD_v2"
+    fn upload_f32(to: u64, @ptr from: [f32], bytes: u64) -> i32 = "cuMemcpyHtoD_v2"
+    fn download_i32(@ptr mut to: [i32], from: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2"
+    fn download_f32(@ptr mut to: [f32], from: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2"
+    fn launch(function: u64, grid_x: u32, grid_y: u32, grid_z: u32, threads_x: u32, threads_y: u32, threads_z: u32,
+        shared: u32, stream: u64, parameters: u64, @ptr extra: [u64]) -> i32 = "cuLaunchKernel"
+    fn wait() -> i32 = "cuCtxSynchronize"
+}
+
+/// The driver function that failed, and its CUDA error number.
+pub struct GpuError { pub message: str }
+
+priv fn ok(status: i32, what: str) fails { GpuError } {
+    if status != 0 { fail GpuError { message: "$what failed with CUDA error $status" } }
+}
+
+/// The parameters of a kernel, in the order of its Blood signature.
+pub struct Args { priv words: Vec<u64>, priv half: bool }
+
+pub fn Args.new() -> Args { Args { words: [], half: false } }
+
+/// A 4-byte parameter. Two of them in sequence share 1 word.
+pub fn Args.u32(mut args: Args, value: u32) {
+    if args.half {
+        let last = args.words.len() - 1
+        args.words[last] = args.words[last] | value.to_u64() << 32
+    } else {
+        args.words.push(value.to_u64())
+    }
+    args.half = !args.half
+}
+
+pub fn Args.f32(mut args: Args, value: f32) { args.u32(value.to_bits()) }
+
+pub fn Args.slice<T>(mut args: Args, buffer: Buffer<T>) {
+    args.words.push(buffer.at)
+    args.words.push(buffer.len)
+    args.half = false
+}
+
+/// GPU memory for `len` values. It stays allocated until `release` or the end of the program.
+@derive(Copy)
+pub struct Buffer<T> { priv at: u64, priv len: u64 }
+
+pub fn Buffer.new<T>(len: u64) -> Buffer<T> needs { Driver } fails { GpuError } {
+    let at: u64 = 0
+    ok(Driver.alloc(mut at, len * std.mem.size_of<T>()), "cuMemAlloc")?
+    Buffer { at, len }
+}
+
+pub fn Buffer.release<T>(buffer: Buffer<T>) needs { Driver } fails { GpuError } {
+    ok(Driver.free(buffer.at), "cuMemFree")?
+}
+
+pub fn upload_i8(values: [i8]) -> Buffer<i8> needs { Driver } fails { GpuError } {
+    let buffer = Buffer.new<i8>(values.len())?
+    ok(Driver.upload_i8(buffer.at, values, values.len()), "cuMemcpyHtoD")?
+    buffer
+}
+
+pub fn upload_i32(values: [i32]) -> Buffer<i32> needs { Driver } fails { GpuError } {
+    let buffer = Buffer.new<i32>(values.len())?
+    ok(Driver.upload_i32(buffer.at, values, values.len() * 4), "cuMemcpyHtoD")?
+    buffer
+}
+
+pub fn upload_f32(values: [f32]) -> Buffer<f32> needs { Driver } fails { GpuError } {
+    let buffer = Buffer.new<f32>(values.len())?
+    ok(Driver.upload_f32(buffer.at, values, values.len() * 4), "cuMemcpyHtoD")?
+    buffer
+}
+
+pub fn download_i32(buffer: Buffer<i32>) -> Vec<i32> needs { Driver } fails { GpuError } {
+    let values: Vec<i32> = Vec.filled(buffer.len, 0)
+    ok(Driver.download_i32(mut values, buffer.at, buffer.len * 4), "cuMemcpyDtoH")?
+    values
+}
+
+pub fn download_f32(buffer: Buffer<f32>) -> Vec<f32> needs { Driver } fails { GpuError } {
+    let values: Vec<f32> = Vec.filled(buffer.len, 0.0)
+    ok(Driver.download_f32(mut values, buffer.at, buffer.len * 4), "cuMemcpyDtoH")?
+    values
+}
+
+/// The most words that the parameters of 1 kernel can have: CUDA allows 4 KiB.
+const MAX_WORDS: u64 = 512
+
+/// A GPU with 1 loaded PTX module.
+@derive(Copy)
+pub struct Device { priv module: u64, priv staging: u64 }
+
+/// Starts the first GPU and loads `ptx`, which the driver compiles for it.
+pub fn Device.open(ptx: str) -> Device needs { Driver } fails { GpuError } {
+    let number: i32 = 0
+    let context: u64 = 0
+    let module: u64 = 0
+    let staging: u64 = 0
+    ok(Driver.init(0), "cuInit")?
+    ok(Driver.device_get(mut number, 0), "cuDeviceGet")?
+    ok(Driver.context_retain(mut context, number), "cuDevicePrimaryCtxRetain")?
+    ok(Driver.context_set(context), "cuCtxSetCurrent")?
+    ok(Driver.alloc_host(mut staging, (MAX_WORDS + 1) * 8), "cuMemAllocHost")?
+    provide { std.mem.Arena } {
+        let image = std.ffi.CStr.from_str(ptx) catch { _ => fail GpuError { message: "the PTX contains a zero byte" } }
+        ok(Driver.module_load(mut module, image), "cuModuleLoadData")?
+    }
+    Device { module, staging }
+}
+
+/// Runs `kernel` with `grid` blocks of `threads` threads, and waits until it is complete.
+///
+/// The driver does not know the types of the parameters, so `args` must match the kernel exactly.
+pub fn Device.run(device: Device, kernel: str, args: Args, grid: (u32, u32), threads: u32) needs { Driver } fails { GpuError } {
+    let function: u64 = 0
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(kernel) catch { _ => fail GpuError { message: "the kernel name contains a zero byte" } }
+        ok(Driver.module_function(mut function, device.module, name), "cuModuleGetFunction $kernel")?
+    }
+    if args.words.len() > MAX_WORDS { fail GpuError { message: "$kernel has more than 4 KiB of parameters" } }
+    // `cuLaunchKernel` takes addresses, so the byte count and the parameters go to memory with a known address.
+    let staged: Vec<u64> = [args.words.len() * 8 - if args.half { 4 } else { 0 }]
+    staged.append_cloned(args.words)
+    let _ = Driver.write_host(device.staging, staged, staged.len() * 8)
+    // CU_LAUNCH_PARAM_BUFFER_POINTER, CU_LAUNCH_PARAM_BUFFER_SIZE, CU_LAUNCH_PARAM_END
+    let extra: [u64; 5] = [1, device.staging + 8, 2, device.staging, 0]
+    ok(Driver.launch(function, grid.0, grid.1, 1, threads, 1, 1, 0, 0, 0, extra), "cuLaunchKernel $kernel")?
+    ok(Driver.wait(), kernel)?
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "cuda"
+    ffi: Ffi {
+        symbols: ["cu*", "memcpy", "blood_cuda_*", "saxpy", "block_sums", "histogram", "matmul_s8", "out_of_bounds"]
+        linux: Link { libs: ["cuda"] }
+    }
+}

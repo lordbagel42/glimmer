@@ -1,0 +1,119 @@
+/// Runs the kernels of `kernels.blood` on the GPU, and compares each result with the CPU.
+namespace cuda
+
+/// Repeatable values from -128 to 127.
+priv fn noise(count: u64) -> Vec<i8> {
+    let state: u32 = 2463534242
+    let values: Vec<i8> = Vec.with_capacity(count)
+    for _ in 0..count {
+        state = state ^ state << 13
+        state = state ^ state >> 17
+        state = state ^ state << 5
+        values.push(((state >> 24).to_i32() - 128).to_i8())
+    }
+    values
+}
+
+priv fn expect(same: bool, what: str) fails { GpuError } {
+    if !same { fail GpuError { message: "$what: the GPU and the CPU have different results" } }
+}
+
+priv fn check_all(device: Device) needs { Driver, std.sys.Stdio } fails { GpuError } {
+    // 1,000 values in blocks of 64 threads: the last block has threads without a value.
+    let x: Vec<f32> = [v.to_f32() for v in noise(1000)]
+    let y: Vec<f32> = [i.to_f32() * 0.5 for i in 0..1000]
+    let on_gpu = upload_f32(y)?
+    let args = Args.new()
+    args.f32(3.0)
+    args.slice(upload_f32(x)?)
+    args.slice(on_gpu)
+    device.run("saxpy", args, (16, 1), 64)?
+    expect(download_f32(on_gpu)? == [3.0 * x[i] + y[i] for i in 0..1000], "saxpy")?
+    std.sys.Stdio.eprintln("ok saxpy")
+
+    // 48 is not a power of 2, so in 1 step a thread has no partner.
+    let values: Vec<i32> = [v.to_i32() * 1000 for v in noise(480)]
+    let sums = Buffer.new<i32>(10)?
+    args = Args.new()
+    args.slice(upload_i32(values)?)
+    args.slice(sums)
+    device.run("block_sums", args, (10, 1), 48)?
+    let want: Vec<i32> = Vec.filled(10, 0)
+    for i in 0..480 { want[i / 48] += values[i] }
+    expect(download_i32(sums)? == want, "block_sums")?
+    std.sys.Stdio.eprintln("ok block_sums")
+
+    let bins: Vec<i32> = [(v.to_i32() + 128) / 16 for v in noise(100_000)]
+    let zeros: [i32; 16] = [0; 16]
+    let counts = upload_i32(zeros)?
+    args = Args.new()
+    args.slice(upload_i32(bins)?)
+    args.slice(counts)
+    device.run("histogram", args, (391, 1), 256)?
+    want = Vec.filled(16, 0)
+    for bin in bins { want[bin.to_u64()] += 1 }
+    expect(download_i32(counts)? == want, "histogram")?
+    std.sys.Stdio.eprintln("ok histogram")
+
+    // All 3 sizes differ, so a mistake in the layout of 1 matrix changes the result.
+    let (m, n, k): (u64, u64, u64) = (48, 40, 96)
+    let a = noise(m * k)
+    let b: Vec<i8> = noise(m * k + n * k).slice(m * k, m * k + n * k)
+    let out = Buffer.new<i32>(m * n)?
+    args = Args.new()
+    args.slice(upload_i8(a)?)
+    args.slice(upload_i8(b)?)
+    args.u32(n.to_u32())
+    args.u32(k.to_u32())
+    args.slice(out)
+    device.run("matmul_s8", args, (3, 5), 32)?
+    want = Vec.filled(m * n, 0)
+    for r in 0..m {
+        for c in 0..n {
+            for i in 0..k { want[r * n + c] += a[r * k + i].to_i32() * b[c * k + i].to_i32() }
+        }
+    }
+    expect(download_i32(out)? == want, "matmul_s8")?
+    std.sys.Stdio.eprintln("ok matmul_s8")
+
+    // This one is last: a kernel that stops makes the context of this process unusable.
+    args = Args.new()
+    args.slice(Buffer.new<i32>(64)?)
+    let stopped = try {
+        device.run("out_of_bounds", args, (1, 1), 1)?
+        false
+    } catch {
+        GpuError { message } => {
+            std.sys.Stdio.eprintln("ok out_of_bounds stopped: $message")
+            true
+        },
+    }
+    if !stopped { fail GpuError { message: "out_of_bounds wrote after the end of its slice" } }
+}
+
+/// `cuda-check KERNELS.ptx`
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: cuda-check KERNELS.ptx")
+        return 2
+    }
+    try {
+        let ptx = std.sys.Fs.read_text(args[0])?
+        provide { Driver } { check_all(Device.open(ptx)?)? }
+        0
+    } catch {
+        GpuError { message } => {
+            std.sys.Stdio.eprintln(message)
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$path: ${kind.message()}")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("${args[0]} is not UTF-8")
+            1
+        },
+    }
+}

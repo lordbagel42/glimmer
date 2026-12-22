@@ -1,0 +1,89 @@
+/// Kernels that show and test each part of `Gpu`. `check.blood` compares them with the CPU.
+namespace cuda.kernels
+
+/// `y = a * x + y`
+@c_fn("saxpy", signal_safe: true)
+pub fn saxpy(a: f32, x: [f32], mut y: [f32]) needs { cuda.Gpu } {
+    let i = (cuda.Gpu.block_x() * cuda.Gpu.threads() + cuda.Gpu.thread()).to_u64()
+    if i < x.len() { y[i] = cuda.Gpu.fma(a, x[i], y[i]) }
+}
+
+/// `sums[b]` is the sum of the values of block `b`, which the threads add in pairs through shared memory.
+@c_fn("block_sums", signal_safe: true)
+pub fn block_sums(x: [i32], mut sums: [i32]) needs { cuda.Gpu } {
+    let me = cuda.Gpu.thread()
+    let count = cuda.Gpu.threads()
+    let i = (cuda.Gpu.block_x() * count + me).to_u64()
+    cuda.Gpu.shared_store(me * 4, if i < x.len() { x[i] } else { 0 })
+    let step: u32 = 1
+    while step < count {
+        cuda.Gpu.barrier()
+        if me % (step * 2) == 0 && me + step < count {
+            cuda.Gpu.shared_store(me * 4, cuda.Gpu.shared_load(me * 4) + cuda.Gpu.shared_load((me + step) * 4))
+        }
+        step *= 2
+    }
+    if me == 0 { sums[cuda.Gpu.block_x().to_u64()] = cuda.Gpu.shared_load(0) }
+}
+
+/// Counts how often each value of `x` occurs.
+@c_fn("histogram", signal_safe: true)
+pub fn histogram(x: [i32], mut counts: [i32]) needs { cuda.Gpu } {
+    let i = (cuda.Gpu.block_x() * cuda.Gpu.threads() + cuda.Gpu.thread()).to_u64()
+    if i < x.len() {
+        let bin = x[i].to_u64()
+        let _ = cuda.Gpu.atomic_add(mut counts, bin, 1)
+    }
+}
+
+/// `out = a * b` on the tensor cores. `a` is `m` rows of `k` bytes, `b` is `n` columns of `k` bytes, and `out` is
+/// `m` rows of `n`. `m`, `n` and `k` are multiples of 16, 8 and 32. Block (x, y) makes the 16x8 tile at (x, y).
+@c_fn("matmul_s8", signal_safe: true)
+pub fn matmul_s8(a: [i8], b: [i8], n: u32, k: u32, mut out: [i32]) needs { cuda.Gpu } {
+    let me = cuda.Gpu.thread()
+    let row = cuda.Gpu.block_x() * 16
+    let col = cuda.Gpu.block_y() * 8
+    let acc = cuda.Quad { a: 0, b: 0, c: 0, d: 0 }
+    let at: u32 = 0
+    while at < k {
+        // `a` is at 0 in shared memory, 16 rows of 32 bytes. `b` is at 512, 8 columns of 32 bytes.
+        let half = me % 2 * 16
+        cuda.Gpu.shared_copy16(me * 16, a, (row + me / 2).to_u64() * k.to_u64() + (at + half).to_u64())
+        if me < 16 {
+            cuda.Gpu.shared_copy16(512 + me * 16, b, (col + me / 2).to_u64() * k.to_u64() + (at + half).to_u64())
+        }
+        cuda.Gpu.barrier()
+        let left = cuda.Quad { a: 0, b: 0, c: 0, d: 0 }
+        let right = cuda.Pair { a: 0, b: 0 }
+        cuda.Gpu.ldmatrix_x4(me % 16 * 32 + me / 16 * 16, mut left)
+        cuda.Gpu.ldmatrix_x2(512 + me % 8 * 32 + me / 8 % 2 * 16, mut right)
+        cuda.Gpu.mma_s8(left, right, mut acc)
+        cuda.Gpu.barrier()
+        at += 32
+    }
+    let first = (row + me / 4).to_u64() * n.to_u64() + (col + me % 4 * 2).to_u64()
+    let second = first + 8 * n.to_u64()
+    out[first] = acc.a
+    out[first + 1] = acc.b
+    out[second] = acc.c
+    out[second + 1] = acc.d
+}
+
+/// Writes 1 element after the end of `out`, to show that the check stops the kernel.
+@c_fn("out_of_bounds", signal_safe: true)
+pub fn out_of_bounds(mut out: [i32]) needs { cuda.Gpu } {
+    out[out.len() + cuda.Gpu.thread().to_u64()] = 1
+}
+
+/// Makes the kernels reachable, so that `glimmer ptx` compiles them. It never runs.
+pub fn main() {
+    provide { cuda.Gpu } {
+        let words: Vec<i32> = []
+        let floats: Vec<f32> = []
+        saxpy(0.0, [], mut floats)
+        block_sums([], mut words)
+        histogram([], mut words)
+        matmul_s8([], [], 0, 0, mut words)
+        out_of_bounds(mut words)
+    }
+}
