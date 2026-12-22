@@ -4349,6 +4349,7 @@ private:
         int32_t n_prefill_runnable = 0;
         int32_t n_gen_total = 0;
         int32_t n_gen_spec_fresh = 0;
+        int32_t n_prefill_left     = INT32_MAX;  // of the prompt that is processed first, the shortest one
         for (const auto & s : slots) {
             if (!s.is_processing()) continue;
             if (is_slot_mtmd_encoding(s)) continue; // encoding on CPU thread: don't throttle GPU slots!
@@ -4362,6 +4363,7 @@ private:
                 if ((s.state == SLOT_STATE_PROCESSING_PROMPT || s.state == SLOT_STATE_STARTED) &&
                     s.task->type != SERVER_TASK_TYPE_TTS && s.task->type != SERVER_TASK_TYPE_REALTIME) {
                     n_prefill_runnable++;
+                    n_prefill_left = std::min(n_prefill_left, s.task->n_tokens() - s.prompt.n_tokens());
                 }
             }
         }
@@ -4388,7 +4390,8 @@ private:
                 mixed_decode_budget--;
                 allow_spec_tree = true;
             } else {
-                mixed_decode_budget = mixed_decode_steps;
+                // finish a short prompt soon, its user waits for the first token; a long one must not slow the others down for minutes
+                mixed_decode_budget = n_prefill_left <= 8192 ? 1 : mixed_decode_steps;
                 prefill_only_turn = true;
             }
         }
