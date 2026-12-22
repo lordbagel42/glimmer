@@ -2,6 +2,36 @@
 
 Glimmer is a patched `llama.cpp` runtime with local model files on LEGION. The GitHub repository is the source for code and configuration. Model weights, `service.env`, logs, PID files and the prompt cache stay on LEGION and must not enter Git.
 
+## Standing approval
+
+Raygen approves all Glimmer work in advance. Do not ask him before you commit, push to `main`, build on the GPU, run tests, deploy, or restart the live service. This also covers the Glimmer systemd units and live service outages for tests. Test the change, ship it, and tell him the result.
+
+Ask only before you rewrite `main` history, delete model files or other data that you cannot make again, or change systems outside Glimmer.
+
+If another thread blocks you, solve it with that thread through `send_thread_message`. Do not send Raygen the question.
+
+## Work locks
+
+Many threads work on Glimmer at the same time. `tools/lock.py` shows who works on what. The locks are in [`locks.json` on the `locks` branch](https://github.com/lordbagel42/glimmer/blob/locks/locks.json), so orbs and LEGION see the same file. Each lock has a link to the Amp thread and one sentence about the work. Change the file only with the tool.
+
+```sh
+tools/lock.py status
+tools/lock.py take legion "Benchmark the new IQ2_XS kernel" --minutes 30 --wait 20
+tools/lock.py free legion
+```
+
+1. Run `status` before you start.
+2. Take `legion` before you use the LEGION GPU, run a benchmark or a large build there, change `/home/raygen/Projects/local-glimmer`, or restart the live service. `tools/deploy.sh` stops if you do not hold this lock.
+3. Run each GPU command on LEGION, and each script that stops the live service, under `flock -o /tmp/glimmer-gpu.lock COMMAND`. Do this also when you hold `legion`: older scripts use only this file, and Linux frees it if the command stops. If the file does not exist, run `touch` and `chmod 666` on it.
+4. Take a lock for the source area that you change, such as `cuda`, `server`, `speculative` or `chat`. Use the area name that `status` shows if one fits.
+5. If another thread holds the lock, do other work or use `--wait`. Send a message to that thread if your work is short, urgent, or overlaps with its work. Agree on the order, or combine the 2 changes into 1 test and 1 deployment.
+6. Run `take` again to renew the lock before it expires. The default is 60 minutes, and the maximum is 240 minutes.
+7. Run `free` when the work is complete, and before you wait for a person. Leave the live service healthy before you free `legion`.
+
+You can take an expired lock. First make sure that the work of the previous thread stopped. A push to `main` needs no lock: if Git rejects it, fetch, rebase your commits, run the tests again, and push.
+
+Outside Amp, pass a name: `tools/lock.py --agent NAME take ...`.
+
 ## Orb setup
 
 - Amp runs `.agents/setup` for a fresh orb.
@@ -15,7 +45,7 @@ The patched runtime is under `llama.cpp/`. Read and follow `llama.cpp/AGENTS.md`
 
 ## GitHub branches
 
-Use `main` for the source that the runner may install. Use a feature branch for work that is not ready for the runner. Push only after the user approves the push. Do not rewrite `main` history.
+Use `main` for the source that the runner may install. Use a feature branch for work that is not ready for the runner. The `locks` branch holds only the work locks; do not merge or delete it. Push without a request for approval. Do not rewrite `main` history.
 
 ## Runner synchronization
 
@@ -45,6 +75,6 @@ The two commit IDs must match after a successful sync. If the timer skips the up
 
 ## Live service boundary
 
-The live service uses `/home/raygen/Projects/local-glimmer`, not the GitHub checkout. Never restart it as part of an orb setup or a source sync. GPU builds and performance checks require a separate worktree or an explicit user request; they must not use the live service's model files or port by accident.
+The live service uses `/home/raygen/Projects/local-glimmer`, not the GitHub checkout. Never restart it as part of an orb setup or a source sync. For a deployment or a test that needs an outage, take the `legion` lock first. Do GPU builds and performance checks in a separate worktree; they must not use the live service's model files or port by accident.
 
-The `systemd/` files document both the sync timer and the live service. Installing or changing system units affects LEGION outside the repository and requires explicit user approval.
+The `systemd/` files document both the sync timer and the live service. Installing or changing system units affects LEGION outside the repository and needs the `legion` lock.

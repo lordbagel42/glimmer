@@ -13,4 +13,5 @@ g++ -O2 -std=c++17 -I$L/ggml/include tools/pack_glimmer_fused.cpp -L$L/build/bin
 ```
 
 `subset_fr_head` keeps chosen rows of the DFlash2 FR-Spec head (`ids.txt`, one target token id per line, count a multiple of 256).
-`deploy.sh new.env` copies `new.env` to `service.env`, restarts the service when slots are idle, and rolls back if it does not come up healthy.
+`deploy.sh new.env` copies `new.env` to `service.env`, restarts the service when slots are idle, and rolls back if it does not come up healthy. It needs the `legion` lock.
+`lock.py` shows, takes and frees the work locks that all threads share. See [AGENTS.md](../AGENTS.md#work-locks).

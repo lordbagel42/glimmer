@@ -3,6 +3,7 @@
 set -u
 ROOT=/home/raygen/Projects/local-glimmer
 NEW_ENV=$1
+"$(dirname "$0")/lock.py" check legion || exit 1
 SC="sudo -n -u raygen XDG_RUNTIME_DIR=/run/user/1000 systemctl --user"
 
 busy() { curl -s http://127.0.0.1:8001/slots | python3 -c 'import sys,json; print(sum(x["is_processing"] for x in json.load(sys.stdin)))' 2>/dev/null || echo 0; }
