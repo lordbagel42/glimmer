@@ -7060,8 +7060,8 @@ int64_t glimmer_recover_budget(const std::string & key, const std::vector<const 
     return 0;
 }
 
-// how often the task's last tool step was already made with the same calls and the same results, digits aside
-// (they hold durations and timestamps); 0 unless this shows a loop: 3 equal steps, or 2 that also reason equally
+// how often the task's last tool step was already made with the same calls and the same results, apart from
+// the "duration_ms" that fx adds to them; 0 unless this shows a loop: 3 equal steps, or 2 that also reason equally
 int glimmer_count_loop(const json & messages) {
     struct tool_step {
         std::string calls;
@@ -7075,7 +7075,11 @@ int glimmer_count_loop(const json & messages) {
         const std::string role = message.value("role", "");
         if (role == "tool") {
             std::string text = message.value("content", json()).dump();
-            text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char c) { return std::isdigit(c); }), text.end());
+            for (size_t pos = 0; (pos = text.find("duration_ms", pos)) != std::string::npos;) {
+                pos = std::min(text.find(':', pos), text.size());
+                const size_t end = std::min(text.find_first_not_of(": 0123456789", pos), text.size());
+                text.erase(pos, end - pos);
+            }
             results += text + "\n";
         } else if (role == "assistant") {
             if (!message.contains("tool_calls") || message["tool_calls"].empty()) {
@@ -7320,7 +7324,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                 " times in this task and got the same result each time. The result will not change. "
                 "Do not make this call again, and do not repeat the steps that followed it before. Use what the earlier results already show: "
                 "take a step you have not taken yet, or finish and report what you found and what is still open. "
-                "Only if you are waiting for something to change, wait longer before you check it again.";
+                "Only if you are waiting for something to change, wait longer before you check it again. Do not mention this note.";
         }
         if (!note.empty()) {
             // part of the tool result: a user message here would look like a new request to the model
