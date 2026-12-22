@@ -2484,9 +2484,9 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
-            // TODO: tmp until backend sampling is fully implemented
             use_backend_sampling &= params_base.n_outputs_max_per_seq <= 1 || common_sampler_backend_complete(slot.smpl.get());
 
+            // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 slot.use_prefilter = false;
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
@@ -2496,6 +2496,10 @@ private:
                         n_prefilter > 0 && n_prefilter <= server_slot::N_PREFILTER);
                 if (!slot.use_prefilter) {
                     llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                }
+                // the draft can then guess the token that will be drawn, instead of the most likely one
+                if (n_prefilter > 0 && !params_base.speculative.draft.learn_dir.empty()) {
+                    common_sampler_share_noise(slot.smpl.get());
                 }
             }
             {
@@ -4516,6 +4520,10 @@ private:
                             /* .tree_max_branches = */ slot_tree_max_branches,
                             /* .temp              = */ slot.task->params.sampling.temp,
                             /* .seed              = */ slot.task->params.sampling.seed,
+                            /* .noise             = */ common_sampler_get_noise(slot.smpl.get()),
+                            /* .penalty_last_n    = */ slot.task->params.sampling.penalty_last_n,
+                            /* .penalty_freq      = */ slot.task->params.sampling.penalty_freq,
+                            /* .penalty_present   = */ slot.task->params.sampling.penalty_present,
                         };
 
                         drafting.push_back(&slot);
@@ -6467,6 +6475,7 @@ private:
                             const auto * cur_p = common_sampler_get_candidates(slot.smpl.get(), false);
                             targets[u].cands.assign(cur_p->data, cur_p->data + cur_p->size);
                             targets[u].weight = 1.0f;
+                            targets[u].drawn  = tok;
                         }
                         common_sampler_accept(slot.smpl.get(), tok, true);
                         accepted.push_back(tok);

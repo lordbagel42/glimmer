@@ -661,6 +661,123 @@ bool common_sampler_backend_complete(const struct common_sampler * gsmpl) {
     return !penalties || std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_PENALTIES) == params.samplers.end();
 }
 
+float common_shared_noise::gumbel(llama_token id) const {
+    // splitmix64 finalizer over the seed, the position and the token
+    uint64_t h = seed;
+    for (const uint64_t v : { pos, (uint64_t) id }) {
+        h += 0x9e3779b97f4a7c15ull + v;
+        h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9ull;
+        h = (h ^ (h >> 27)) * 0x94d049bb133111ebull;
+        h ^= h >> 31;
+    }
+    const double u = ((double) (h >> 11) + 0.5) * 0x1.0p-53; // never 0 or 1
+    return (float) -std::log(-std::log(u));
+}
+
+struct noise_dist_ctx {
+    uint32_t            seed;
+    common_shared_noise noise;
+};
+
+static const char * noise_dist_name(const struct llama_sampler * /*smpl*/) {
+    return "noise-dist";
+}
+
+static void noise_dist_accept(struct llama_sampler * smpl, llama_token /*token*/) {
+    ((noise_dist_ctx *) smpl->ctx)->noise.pos++;
+}
+
+static void noise_dist_apply(struct llama_sampler * smpl, llama_token_data_array * cur_p) {
+    const auto & noise = ((const noise_dist_ctx *) smpl->ctx)->noise;
+
+    cur_p->selected = -1;
+    if (cur_p->size == 0) {
+        return;
+    }
+
+    float max_l = cur_p->data[0].logit;
+    for (size_t i = 1; i < cur_p->size; ++i) {
+        max_l = std::max(max_l, cur_p->data[i].logit);
+    }
+
+    double sum  = 0.0;
+    float  best = -INFINITY;
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        auto & d = cur_p->data[i];
+        d.p = std::exp(d.logit - max_l);
+        sum += d.p;
+        if (d.p > 0.0f) {
+            const float score = d.logit - max_l + noise.gumbel(d.id);
+            if (cur_p->selected < 0 || score > best) {
+                best            = score;
+                cur_p->selected = i;
+            }
+        }
+    }
+    for (size_t i = 0; i < cur_p->size; ++i) {
+        cur_p->data[i].p /= sum;
+    }
+}
+
+static void noise_dist_reset(struct llama_sampler * smpl) {
+    auto * ctx = (noise_dist_ctx *) smpl->ctx;
+
+    std::random_device rd;
+    ctx->noise = { true, ctx->seed == LLAMA_DEFAULT_SEED ? ((uint64_t) rd() << 32) | rd() : ctx->seed, 0 };
+}
+
+static struct llama_sampler * noise_dist_clone(const struct llama_sampler * smpl);
+
+static void noise_dist_free(struct llama_sampler * smpl) {
+    delete (noise_dist_ctx *) smpl->ctx;
+}
+
+static void noise_dist_copy_state(const struct llama_sampler * src, struct llama_sampler * dst) {
+    *(noise_dist_ctx *) dst->ctx = *(const noise_dist_ctx *) src->ctx;
+}
+
+static struct llama_sampler_i noise_dist_i = {
+    /* .name              = */ noise_dist_name,
+    /* .accept            = */ noise_dist_accept,
+    /* .apply             = */ noise_dist_apply,
+    /* .reset             = */ noise_dist_reset,
+    /* .clone             = */ noise_dist_clone,
+    /* .free              = */ noise_dist_free,
+    /* .backend_init      = */ nullptr,
+    /* .backend_accept    = */ nullptr,
+    /* .backend_apply     = */ nullptr,
+    /* .backend_set_input = */ nullptr,
+    /* .backend_reset     = */ nullptr,
+    /* .copy_state        = */ noise_dist_copy_state,
+};
+
+static struct llama_sampler * noise_dist_clone(const struct llama_sampler * smpl) {
+    return llama_sampler_init(&noise_dist_i, new noise_dist_ctx(*(const noise_dist_ctx *) smpl->ctx));
+}
+
+void common_sampler_share_noise(struct common_sampler * gsmpl) {
+    const int32_t last = llama_sampler_chain_n(gsmpl->chain) - 1;
+    if (last < 0 || std::strstr(llama_sampler_name(llama_sampler_chain_get(gsmpl->chain, last)), "dist") == nullptr) {
+        return;
+    }
+    llama_sampler_free(llama_sampler_chain_remove(gsmpl->chain, last));
+
+    llama_sampler * smpl = llama_sampler_init(&noise_dist_i, new noise_dist_ctx{ gsmpl->params.seed, {} });
+    llama_sampler_reset(smpl);
+    llama_sampler_chain_add(gsmpl->chain, smpl);
+}
+
+common_shared_noise common_sampler_get_noise(const struct common_sampler * gsmpl) {
+    const int32_t last = gsmpl ? llama_sampler_chain_n(gsmpl->chain) - 1 : -1;
+    if (last >= 0) {
+        const llama_sampler * smpl = llama_sampler_chain_get(gsmpl->chain, last);
+        if (smpl->iface == &noise_dist_i) {
+            return ((const noise_dist_ctx *) smpl->ctx)->noise;
+        }
+    }
+    return {};
+}
+
 bool common_sampler_needs_raw_logits(const struct common_sampler * gsmpl) {
     return gsmpl && (gsmpl->grmr || gsmpl->rbudget);
 }

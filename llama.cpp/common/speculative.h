@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "sampling.h"
 
 struct common_speculative;
 
@@ -67,6 +68,7 @@ struct common_spec_tree_node {
 struct common_spec_tree_target {
     std::vector<llama_token_data> cands;
     float weight = 0.0f; // probability that the target gets to this node, 0 if the distribution is not known
+    llama_token drawn = LLAMA_TOKEN_NULL; // the token that the target sampled here, if it got here
 
     float prob_of(llama_token id) const;
 };
@@ -102,6 +104,12 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // what else is known about the draw of the target, read only when the drafter learns
+    common_shared_noise noise; // for the token after id_last
+    int32_t penalty_last_n  = 0;
+    float   penalty_freq    = 0.0f;
+    float   penalty_present = 0.0f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

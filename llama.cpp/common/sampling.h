@@ -60,6 +60,23 @@ int32_t common_sampler_n_prefilter(const struct common_params_sampling & params,
 // whether the backend can run the whole chain when a sequence has several outputs per batch, as in speculative decoding
 bool common_sampler_backend_complete(const struct common_sampler * gsmpl);
 
+// Random numbers that the sampler and a draft model can both compute before the target model runs.
+// The sampler takes the token with the highest log(p) + gumbel(token), which draws exactly from p (Gumbel-max).
+// The numbers do not depend on p, so a draft that uses them for its guess does not change the output distribution.
+struct common_shared_noise {
+    bool     enabled = false;
+    uint64_t seed    = 0;
+    uint64_t pos     = 0; // increases by 1 with every accepted token
+
+    float gumbel(llama_token id) const;
+};
+
+// make the sampler draw with shared noise, does nothing if the sampler does not end with a plain draw
+void common_sampler_share_noise(struct common_sampler * gsmpl);
+
+// the noise for the next token, not enabled if the sampler does not use it
+common_shared_noise common_sampler_get_noise(const struct common_sampler * gsmpl);
+
 // whether llama_set_raw_logits() must be on while the prefilter is used
 bool common_sampler_needs_raw_logits(const struct common_sampler * gsmpl);
 

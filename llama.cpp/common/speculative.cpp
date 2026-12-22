@@ -25,6 +25,7 @@
 #include <queue>
 #include <random>
 #include <cinttypes>
+#include <unordered_map>
 
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -2134,6 +2135,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 if (scorer) {
                     nodes.resize(tree_max_nodes);
                 }
+
+                // the frequency and presence penalties of the target count the last tokens
+                std::unordered_map<llama_token, int32_t> counts;
+                const bool penalized = scorer && dp.penalty_last_n > 0 && (dp.penalty_freq != 0.0f || dp.penalty_present != 0.0f);
+                if (penalized) {
+                    for (int32_t i = std::max(0, p_end + 1 - dp.penalty_last_n); i < p_end; ++i) {
+                        counts[(*ptoks)[i]]++;
+                    }
+                    counts[dp.id_last]++;
+                }
                 int32_t n_branches = 1;
 
                 struct cand_entry {
@@ -2204,7 +2215,21 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     double eff_prob[32];
                     if (scorer) {
                         auto & node = nodes[u];
-                        node.ctx    = { tree[u].depth, t0, t1, ng_match1, ng_match2, dp.temp };
+                        node.ctx    = { tree[u].depth, t0, t1, ng_match1, ng_match2, dp.temp, dp.noise, {} };
+                        node.ctx.noise.pos += tree[u].depth;
+                        node.ctx.noise.enabled &= dp.temp > 0.0f;
+                        if (penalized) {
+                            node.ctx.penalty.resize(top_k);
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                const llama_token tk = (llama_token) row[k];
+                                const auto it = counts.find(tk);
+                                int32_t n = it == counts.end() ? 0 : it->second;
+                                for (int32_t v = u; v > 0; v = tree[v].parent) {
+                                    n += tree[v].token == tk;
+                                }
+                                node.ctx.penalty[k] = n > 0 ? n * dp.penalty_freq + dp.penalty_present : 0.0f;
+                            }
+                        }
                         node.row    = pos;
                         node.cand_k = node_cand_k[u];
                         scorer->predict(node.ctx, row, scores, probs_local);
@@ -2429,7 +2454,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             for (int32_t k = 0; k < selector_top_k; ++k) {
                 y[k] = targets[u].prob_of((llama_token) row[k]);
             }
-            scorer->learn(node.ctx, row, row + selector_top_k * (1 + node.cand_k), y.data(), targets[u].weight);
+            scorer->learn(node.ctx, row, row + selector_top_k * (1 + node.cand_k), y.data(), targets[u].weight, targets[u].drawn);
         }
         st.nodes.clear();
     }

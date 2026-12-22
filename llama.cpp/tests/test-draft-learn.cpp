@@ -9,6 +9,7 @@
 #include "gguf.h"
 
 #undef NDEBUG
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -161,8 +162,8 @@ static void test_scorer() {
         assert(p5[0] > p5[1] && p5[1] > p5[2] && p5[0] + p5[1] + p5[2] < 1.0f);
 
         for (int i = 0; i < 500; ++i) {
-            s.learn(after5, ids, scores, y5, 1.0f);
-            s.learn(after6, ids, scores, y6, 1.0f);
+            s.learn(after5, ids, scores, y5, 1.0f, LLAMA_TOKEN_NULL);
+            s.learn(after6, ids, scores, y6, 1.0f, LLAMA_TOKEN_NULL);
         }
         s.predict(after5, ids, scores, p5);
         s.predict(after6, ids, scores, p6);
@@ -185,8 +186,65 @@ static void test_scorer() {
     std::remove(fname.c_str());
 }
 
+// a draw with shared noise must follow the probabilities of the target, and the scorer must learn to predict it
+static void test_shared_noise() {
+    static constexpr int N = 5;
+
+    const float ids[N]    = { 700, 3, 90000, 41, 8 };
+    const float scores[N] = { 2.0f, 1.5f, 1.0f, 0.0f, -1.0f };
+    const float y[N]      = { 0.45f, 0.10f, 0.25f, 0.15f, 0.05f };
+
+    const auto draw = [&](const common_shared_noise & noise) {
+        int best = 0;
+        for (int k = 1; k < N; ++k) {
+            if (std::log(y[k]) + noise.gumbel((llama_token) ids[k]) >
+                std::log(y[best]) + noise.gumbel((llama_token) ids[best])) {
+                best = k;
+            }
+        }
+        return best;
+    };
+
+    static constexpr int n = 200000;
+
+    std::vector<double> count(N, 0.0);
+    std::vector<double> pair(N * N, 0.0);
+    int                 prev = 0;
+    for (int i = 0; i < n; ++i) {
+        const int cur = draw({ true, 1234, (uint64_t) i });
+        count[cur] += 1.0 / n;
+        pair[prev * N + cur] += 1.0 / n;
+        prev = cur;
+    }
+    for (int k = 0; k < N; ++k) {
+        assert(std::fabs(count[k] - y[k]) < 0.005);
+        for (int j = 0; j < N; ++j) {
+            // draws of consecutive tokens must be independent
+            assert(std::fabs(pair[k * N + j] - y[k] * y[j]) < 0.005);
+        }
+    }
+
+    common_draft_scorer scorer(N, "");
+    int                 n_hit = 0;
+    for (int i = 0; i < 20000; ++i) {
+        common_draft_scorer::context ctx;
+        ctx.noise = { true, 77, (uint64_t) i };
+
+        float p[N];
+        scorer.predict(ctx, ids, scores, p);
+        const int cur = draw(ctx.noise);
+        if (i >= 10000) {
+            n_hit += std::max_element(p, p + N) - p == cur;
+        }
+        scorer.learn(ctx, ids, scores, y, 1.0f, (llama_token) ids[cur]);
+    }
+    // without the noise the best guess is right in 45% of the cases
+    assert(n_hit > 9000);
+}
+
 int main() {
     test_vocab();
     test_scorer();
+    test_shared_noise();
     return 0;
 }

@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 
-static constexpr uint32_t STATE_MAGIC = 0x31534444;  // "DDS1"
+static constexpr uint32_t STATE_MAGIC = 0x32534444;  // "DDS2"
 
 static constexpr uint32_t TABLE_BITS = 20;
 static constexpr uint32_t TABLE_SIZE = 1u << TABLE_BITS;
@@ -22,6 +22,11 @@ static constexpr float LR_FLAT    = 0.01f;
 static constexpr float INIT_SCALE = 0.62f;
 static constexpr float MAX_WEIGHT = 6.0f;
 static constexpr float MIN_GRAD   = 1e-3f;
+static constexpr float LR_DRAW    = 0.003f;
+static constexpr float INIT_PROB  = 1.05f;
+static constexpr float INIT_NOISE = 0.55f;
+static constexpr float INIT_NONE  = 0.35f;
+static constexpr float MIN_LOG_P  = -12.0f;
 
 static uint32_t hash_tokens(uint32_t salt, uint32_t a, uint32_t b, uint32_t c) {
     uint32_t h = salt;
@@ -56,6 +61,11 @@ void common_draft_scorer::reset() {
         std::fill_n(q.depth_scale, MAX_DEPTH, 0.0f);
         std::fill_n(q.none, MAX_DEPTH, -2.5f);
     }
+    for (auto & d : draw) {
+        std::fill_n(d.prob, MAX_DEPTH, INIT_PROB);
+        std::fill_n(d.noise, MAX_DEPTH, INIT_NOISE);
+        std::fill_n(d.none, MAX_DEPTH, INIT_NONE);
+    }
 }
 
 void common_draft_scorer::eval(const context & ctx, const float * ids, const float * scores, features & f) const {
@@ -83,6 +93,9 @@ void common_draft_scorer::eval(const context & ctx, const float * ids, const flo
         } else if (id == ctx.match_short) {
             z[k] += q.match_short;
         }
+        if (!ctx.penalty.empty()) {
+            z[k] -= ctx.penalty[k] / std::max(ctx.temp, 0.3f);
+        }
     }
     f.flat    = std::log(sum);
     z[n_cand] = q.none[f.depth] + q.none_flat * f.flat;
@@ -98,9 +111,44 @@ void common_draft_scorer::eval(const context & ctx, const float * ids, const flo
     }
 }
 
+void common_draft_scorer::eval_draw(const context &  ctx,
+                                    const float *    ids,
+                                    const features & f,
+                                    float *          noise,
+                                    float *          p_draw) const {
+    const draw_params & d = draw[f.par - par];
+
+    float z[MAX_CAND + 1];
+    for (int32_t k = 0; k <= n_cand; ++k) {
+        z[k] = d.prob[f.depth] * std::max(std::log(f.p[k]), MIN_LOG_P);
+        if (k < n_cand) {
+            noise[k] = ctx.noise.gumbel((llama_token) ids[k]);
+            z[k] += d.noise[f.depth] * noise[k];
+        } else {
+            z[k] += d.none[f.depth];
+        }
+    }
+    const float z_max = *std::max_element(z, z + n_cand + 1);
+    float       sum   = 0.0f;
+    for (int32_t k = 0; k <= n_cand; ++k) {
+        p_draw[k] = std::exp(z[k] - z_max);
+        sum += p_draw[k];
+    }
+    for (int32_t k = 0; k <= n_cand; ++k) {
+        p_draw[k] /= sum;
+    }
+}
+
 void common_draft_scorer::predict(const context & ctx, const float * ids, const float * scores, float * p) const {
     features f;
     eval(ctx, ids, scores, f);
+    if (ctx.noise.enabled) {
+        float noise[MAX_CAND];
+        float p_draw[MAX_CAND + 1];
+        eval_draw(ctx, ids, f, noise, p_draw);
+        std::copy_n(p_draw, n_cand, p);
+        return;
+    }
     std::copy_n(f.p, n_cand, p);
 }
 
@@ -108,7 +156,8 @@ void common_draft_scorer::learn(const context & ctx,
                                 const float *   ids,
                                 const float *   scores,
                                 const float *   y,
-                                float           weight) {
+                                float           weight,
+                                llama_token     drawn) {
     features f;
     eval(ctx, ids, scores, f);
     if (!std::isfinite(f.p[n_cand]) || !(weight > 0.0f)) {
@@ -121,6 +170,29 @@ void common_draft_scorer::learn(const context & ctx,
     const auto step = [&](float & w, float lr, float g, float limit) {
         w = std::clamp(w + lr * weight * g, -limit, limit);
     };
+
+    if (ctx.noise.enabled && drawn != LLAMA_TOKEN_NULL) {
+        float noise[MAX_CAND];
+        float p_draw[MAX_CAND + 1];
+        eval_draw(ctx, ids, f, noise, p_draw);
+
+        float g_prob  = 0.0f;
+        float g_noise = 0.0f;
+        float y_miss  = 1.0f;
+        for (int32_t k = 0; k <= n_cand; ++k) {
+            const float hit = k == n_cand ? y_miss : (llama_token) ids[k] == drawn ? 1.0f : 0.0f;
+            const float g   = hit - p_draw[k];
+            g_prob += g * std::max(std::log(f.p[k]), MIN_LOG_P);
+            if (k < n_cand) {
+                g_noise += g * noise[k];
+                y_miss -= hit;
+            }
+        }
+        draw_params & d = draw[f.par - par];
+        step(d.prob[f.depth], LR_DRAW, g_prob, 20.0f);
+        step(d.noise[f.depth], LR_DRAW, g_noise, 20.0f);
+        step(d.none[f.depth], LR_BIAS, y_miss - p_draw[n_cand], 20.0f);
+    }
 
     float y_none  = 1.0f;
     float g_scale = 0.0f;
@@ -159,13 +231,15 @@ bool common_draft_scorer::load() {
     uint32_t hdr[4] = {};
     f.read((char *) hdr, sizeof(hdr));
     f.read((char *) par, sizeof(par));
+    f.read((char *) draw, sizeof(draw));
     f.read((char *) table.data(), table.size() * sizeof(float));
 
     const auto finite = [](const float * p, size_t n) {
         return std::all_of(p, p + n, [](float x) { return std::isfinite(x); });
     };
-    if (!f || hdr[0] != STATE_MAGIC || hdr[1] != (uint32_t) n_cand || hdr[2] != sizeof(par) || hdr[3] != TABLE_SIZE ||
-        !finite((const float *) par, sizeof(par) / (sizeof(float))) || !finite(table.data(), table.size())) {
+    if (!f || hdr[0] != STATE_MAGIC || hdr[1] != (uint32_t) n_cand || hdr[2] != sizeof(par) + sizeof(draw) ||
+        hdr[3] != TABLE_SIZE || !finite((const float *) par, sizeof(par) / (sizeof(float))) ||
+        !finite((const float *) draw, sizeof(draw) / (sizeof(float))) || !finite(table.data(), table.size())) {
         LOG_WRN("%s: ignoring '%s', it is damaged or belongs to another draft model\n", __func__, fname.c_str());
         reset();
         return false;
@@ -181,10 +255,11 @@ bool common_draft_scorer::save() {
 
     const std::string tmp = fname + ".tmp";
     {
-        const uint32_t hdr[4] = { STATE_MAGIC, (uint32_t) n_cand, (uint32_t) sizeof(par), TABLE_SIZE };
+        const uint32_t hdr[4] = { STATE_MAGIC, (uint32_t) n_cand, (uint32_t) (sizeof(par) + sizeof(draw)), TABLE_SIZE };
         std::ofstream  f(tmp, std::ios::binary | std::ios::trunc);
         f.write((const char *) hdr, sizeof(hdr));
         f.write((const char *) par, sizeof(par));
+        f.write((const char *) draw, sizeof(draw));
         f.write((const char *) table.data(), table.size() * sizeof(float));
         f.close();
         if (!f) {
