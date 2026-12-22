@@ -1788,6 +1788,15 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
         }
     }
+    // batches over one list, 16 heads per K/V head: the int8 MMA kernel, with incomplete token groups and masked chunks
+    for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_1 }) {
+        for (int64_t nb : { 16, 67, 256 }) {
+            for (bool widening : { false, true }) {
+                test_cases.emplace_back(
+                    new test_flash_attn_ext_kv_rows(128, 2, 16, 5000, 2304, nb, 1, type_KV, false, false, widening));
+            }
+        }
+    }
     // many lists over a short quantized cache (f16 copy of the whole cache)
     for (ggml_type type_KV : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t nb : {1, 8}) {

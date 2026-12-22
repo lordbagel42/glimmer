@@ -4,6 +4,7 @@
 #include "common-reduce.cuh"
 #include "common-fastdiv.cuh"
 #include "fattn-common.cuh"
+#include "fattn-int8.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
@@ -1277,6 +1278,10 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
+            if (ggml_cuda_flash_attn_ext_should_use_int8(ggml_cuda_info().devices[ggml_cuda_get_device()].cc, dst)) {
+                ggml_cuda_flash_attn_ext_int8(ctx, dst);
+                break;
+            }
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
     }
