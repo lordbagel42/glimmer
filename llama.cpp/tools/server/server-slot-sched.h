@@ -65,6 +65,11 @@ struct server_prompt {
     server_prompt_reuse get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const;
 
     int32_t get_shareable_prefix(const server_tokens & input, bool exact) const;
+
+    // tokens of `input` that do not have to be processed again when this prompt is restored
+    // n_swa: 0 if the state can be cut at any token
+    // pos_min: min position of a live state, -1 for a saved one, which only holds the last window
+    int32_t get_reusable_prefix(const server_tokens & input, int32_t n_swa, llama_pos pos_min = -1) const;
 };
 
 struct server_prompt_data {
@@ -123,6 +128,9 @@ struct server_prompt_cache_disk {
 
     // shorter prompts are not saved, and a file is not read to gain fewer tokens than this
     int32_t min_tokens = 0;
+
+    // see server_prompt_cache::n_swa
+    int32_t n_swa = 0;
 
     // the lora config at startup, the disk only holds the states made with it
     std::vector<common_adapter_lora_info> lora;
@@ -190,6 +198,9 @@ struct server_prompt_cache {
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
 
+    // a state with a sliding window cannot be cut at any token, so rank the states by the tokens they can really give
+    int32_t n_swa = 0;
+
     size_t size() const;
 
     size_t n_tokens() const;
@@ -197,18 +208,33 @@ struct server_prompt_cache {
     server_prompt_cache_state * alloc(const server_prompt & prompt, size_t state_size_main, size_t state_size_drft);
 
     // the cached state that is a better starting point than `prompt` for `tokens_new`, states.end() if none
-    // lcp: the common prefix of that state with `tokens_new`
+    // lcp: the tokens of `tokens_new` that this state can give
+    // pos_min: min position of the live state of `prompt`
     // lora_new: the lora config of the new prompt, the states made with another config are skipped
-    std::list<server_prompt_cache_state>::const_iterator find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const;
+    std::list<server_prompt_cache_state>::const_iterator find_better(
+        const server_prompt &                         prompt,
+        llama_pos                                     pos_min,
+        const server_tokens &                         tokens_new,
+        const std::vector<common_adapter_lora_info> & lora_new,
+        int &                                         lcp,
+        float &                                       f_keep_best) const;
 
     // true if load() can find a better starting point than `prompt`, in the RAM or on disk
-    bool has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const;
+    bool has_better(const server_prompt &                         prompt,
+                    llama_pos                                     pos_min,
+                    const server_tokens &                         tokens_new,
+                    const std::vector<common_adapter_lora_info> & lora_new,
+                    int32_t                                       n_ctx_slot) const;
 
     // restore the result of find_better into the slot `id_slot`
     // n_ctx_slot: longer prompts are not loaded from the disk
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
 
     bool has_prefix(const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_cur) const;
+
+    // the longest common prefix of `tokens` with any known prompt, even if its state cannot be cut there
+    int32_t get_common_prefix(const server_tokens &                         tokens,
+                              const std::vector<common_adapter_lora_info> & lora_cur) const;
 
     void update();
 
@@ -232,6 +258,8 @@ struct server_slot_info {
     const server_prompt * prompt = nullptr;
 
     int32_t n_ctx = 0;
+
+    llama_pos pos_min = -1;  // min position of the live state
 
     // the slot runs a task whose prompt a new task can copy, see select_donor()
     bool can_donate = false;

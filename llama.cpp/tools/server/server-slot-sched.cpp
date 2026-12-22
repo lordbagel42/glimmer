@@ -29,7 +29,8 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // a window that starts at 0 did not lose anything yet
+    if (pos_min < pos_min_thold || (n_swa > 0 && pos_min == 0)) {
         return res;
     }
 
@@ -515,9 +516,21 @@ server_prompt_cache_disk::entry_list::iterator server_prompt_cache_disk::find(co
             continue;
         }
 
-        const size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
+        size_t n_prefix_cur = tokens.get_common_prefix(it->tokens);
 
-        if (is_better_match(n_prefix_cur, float(n_prefix_cur) / n_cur, n_prefix_best, f_keep_min)) {
+        // a system prefix has no checkpoints to go back to, it is only useful as a whole
+        if (it->explicit_system_prefix && n_prefix_cur < n_cur) {
+            continue;
+        }
+
+        const float f_keep_cur = float(n_prefix_cur) / n_cur;
+
+        // the checkpoints are not known before the file is read, expect to go back a full window
+        if (n_prefix_cur < n_cur) {
+            n_prefix_cur -= std::min(n_prefix_cur, (size_t) n_swa);
+        }
+
+        if (is_better_match(n_prefix_cur, f_keep_cur, n_prefix_best, f_keep_min)) {
             n_prefix_best = n_prefix_cur;
             it_best       = it;
         }
@@ -800,11 +813,17 @@ void server_prompt_cache::pop_oldest() {
     states.pop_front();
 }
 
-std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int & lcp, float & f_keep_best) const {
+std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_better(
+    const server_prompt &                         prompt,
+    llama_pos                                     pos_min,
+    const server_tokens &                         tokens_new,
+    const std::vector<common_adapter_lora_info> & lora_new,
+    int &                                         lcp,
+    float &                                       f_keep_best) const {
     // a prompt made with another lora config is cleared before the new one starts, so it counts as empty
     const bool is_empty = prompt.tokens.empty() || lora_should_clear_cache(prompt.lora, lora_new);
 
-    lcp = is_empty ? 0 : prompt.tokens.get_common_prefix(tokens_new);
+    lcp = is_empty ? 0 : prompt.get_reusable_prefix(tokens_new, n_swa, pos_min);
 
     f_keep_best = is_empty ? -1.0f : float(lcp) / prompt.tokens.size();
     float f_sim_best = float(lcp) / tokens_new.size();
@@ -820,7 +839,7 @@ std::list<server_prompt_cache_state>::const_iterator server_prompt_cache::find_b
             continue;
         }
 
-        const int lcp_cur = it->prompt.tokens.get_common_prefix(tokens_new);
+        const int lcp_cur = it->prompt.get_reusable_prefix(tokens_new, n_swa);
 
         const float f_keep_cur = float(lcp_cur) / it->prompt.tokens.size();
         const float f_sim_cur  = float(lcp_cur) / tokens_new.size();
@@ -854,10 +873,30 @@ bool server_prompt_cache::has_prefix(const server_tokens & tokens, const std::ve
     return false;
 }
 
-bool server_prompt_cache::has_better(const server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_ctx_slot) const {
+int32_t server_prompt_cache::get_common_prefix(const server_tokens &                         tokens,
+                                               const std::vector<common_adapter_lora_info> & lora_cur) const {
+    size_t res = 0;
+    for (const auto & st : states) {
+        if (are_lora_equal(st.prompt.lora, lora_cur)) {
+            res = std::max(res, st.prompt.tokens.get_common_prefix(tokens));
+        }
+    }
+    if (disk && are_lora_equal(disk->lora, lora_cur)) {
+        for (const auto & entry : disk->get_entries()) {
+            res = std::max(res, entry.tokens.get_common_prefix(tokens));
+        }
+    }
+    return res;
+}
+
+bool server_prompt_cache::has_better(const server_prompt &                         prompt,
+                                     llama_pos                                     pos_min,
+                                     const server_tokens &                         tokens_new,
+                                     const std::vector<common_adapter_lora_info> & lora_new,
+                                     int32_t                                       n_ctx_slot) const {
     int lcp = 0;
     float f_keep = -1.0f;
-    if (find_better(prompt, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
+    if (find_better(prompt, pos_min, tokens_new, lora_new, lcp, f_keep) != states.cend()) {
         return true;
     }
 
@@ -867,11 +906,14 @@ bool server_prompt_cache::has_better(const server_prompt & prompt, const server_
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot) {
     int lcp_best = 0;
     float f_keep_best = -1.0f;
-    auto it_found = find_better(prompt, tokens_new, lora_new, lcp_best, f_keep_best);
+    auto  it_found    = find_better(prompt, llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), id_slot), tokens_new,
+                                    lora_new, lcp_best, f_keep_best);
 
     if (disk && !lora_should_clear_cache(disk->lora, lora_new)) {
         server_prompt_cache_state state;
-        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best)) {
+        // the checkpoints are known now, so check again that the file is better than the RAM and the slot
+        if (disk->load(tokens_new, lcp_best, n_ctx_slot, state, f_keep_best) &&
+            state.prompt.get_reusable_prefix(tokens_new, n_swa) > lcp_best) {
             SRV_DBG("%s", "__TEST_TAG_PROMPT_CACHE_DISK_LOAD__\n");
             state.prompt.lora = disk->lora;
             lcp_best = state.prompt.tokens.get_common_prefix(tokens_new);
@@ -1130,7 +1172,7 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
     // the checks above only tell if the outgoing state is worth saving
     // the cache can still hold a better start for this task, so ask it
-    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, task.tokens, lora, ret->n_ctx);
+    update_cache = update_cache || prompt_cache->has_better(*ret->prompt, ret->pos_min, task.tokens, lora, ret->n_ctx);
 
     return { ret->id, update_cache };
 }
@@ -1144,6 +1186,18 @@ int32_t server_prompt::get_shareable_prefix(const server_tokens & input, bool ex
 
     // the live state is past the split, only a checkpoint can be shared
     return get_reuse(n, has_new_tokens, 0, INT32_MAX).n_past;
+}
+
+int32_t server_prompt::get_reusable_prefix(const server_tokens & input, int32_t n_swa, llama_pos pos_min) const {
+    const int32_t n = tokens.get_common_prefix(input);
+    if (n_swa <= 0 || n == 0) {
+        return n;
+    }
+
+    if (pos_min < 0) {
+        pos_min = std::max(0, tokens.pos_next() - n_swa);
+    }
+    return get_reuse(n, n < (int32_t) input.size(), n_swa, pos_min).n_past;
 }
 
 server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_info> & slots, const server_task & task, int id_slot, int32_t n_have) const {

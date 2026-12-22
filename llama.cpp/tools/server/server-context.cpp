@@ -400,6 +400,9 @@ struct server_slot {
     // the batch of the prompt ends at this point: a waiting slot copies the state from here, -1 if none
     int32_t n_tokens_split = -1;
 
+    // the prompt cache saves the state after this many prompt tokens, see get_n_tokens_branch(), -1 if not used
+    int32_t n_tokens_branch = -1;
+
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
@@ -515,6 +518,7 @@ struct server_slot {
         id_task_donor  = -1;
         n_tokens_donor = 0;
         n_tokens_split = -1;
+        n_tokens_branch = -1;
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -1885,6 +1889,7 @@ private:
             SRV_TRC("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
             prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            prompt_cache->n_swa = n_swa_reuse;
 
             if (!params_base.cache_disk_path.empty()) {
                 const size_t limit_size = 1024ull*1024ull*(params_base.cache_disk_max_size_mib < 0 ? 0 : params_base.cache_disk_max_size_mib);
@@ -1896,6 +1901,7 @@ private:
                 prompt_cache->disk = std::make_unique<server_prompt_cache_disk>(
                         params_base.cache_disk_path, server_prompt_cache_disk_compat(params_base, id_tgt, id_dft), limit_size, mctx != nullptr);
                 prompt_cache->disk->min_tokens = params_base.cache_disk_min_tokens;
+                prompt_cache->disk->n_swa      = n_swa_reuse;
                 prompt_cache->disk->lora       = params_base.lora_adapters;
             }
         } else {
@@ -2101,6 +2107,7 @@ private:
             info.audio_wait = slot.audio_wait;
             info.preempt_epoch = slot.preempt_epoch;
             info.n_preempt_tokens = (int32_t) slot.preempt_tokens.size();
+            info.pos_min          = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
 
             res.push_back(info);
         }
@@ -2115,6 +2122,28 @@ private:
             && !task.is_stateless()
             && task.params.cache_prompt
             && task.n_tokens_shared == 0;
+    }
+
+    // prompts of one client often share a long start that is not a whole system prompt, f.ex. when its last lines hold the date
+    // return where the task splits from the known prompts if its state would save the next one a lot of work, else -1
+    int32_t get_n_tokens_branch(const server_slot & slot, int32_t n_past) const {
+        const auto & task = *slot.task;
+        if (!prompt_cache || n_swa_reuse <= 0 || !task.params.cache_prompt || task.is_stateless() ||
+            task.tokens.n_media() > 0) {
+            return -1;
+        }
+
+        int32_t res = prompt_cache->get_common_prefix(task.tokens, slot.lora);
+        for (const auto & other : slots) {
+            if (are_lora_equal(other.prompt.lora, slot.lora)) {
+                res = std::max(res, (int32_t) other.prompt.tokens.get_common_prefix(task.tokens));
+            }
+        }
+
+        // two values can start with the same characters, so go back a little
+        res -= res % 64;
+
+        return res >= n_past + 512 && res < task.n_tokens() ? res : -1;
     }
 
     // a busy slot that the task can copy the start of its prompt from, call after the prompt cache update
@@ -4926,6 +4955,8 @@ private:
                             }
                         }
 
+                        slot.n_tokens_branch = get_n_tokens_branch(slot, n_past);
+
                         // [TAG_PROMPT_LOGITS]
                         if (n_past == slot.task->n_tokens() && n_past > 0) {
                             SLT_WRN(slot, "need to evaluate at least 1 token for each active slot (n_past = %d, task.n_tokens() = %d)\n", n_past, slot.task->n_tokens());
@@ -5123,6 +5154,11 @@ private:
                             break;
                         }
 
+                        // the next iteration saves the state here for the other prompts that start like this one
+                        if (slot.prompt.n_tokens() == slot.n_tokens_branch && batch.size() > n_tokens_prev) {
+                            break;
+                        }
+
                         // the outputs of a decision are read from one batch, do not split them
                         if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
                             break;
@@ -5242,7 +5278,8 @@ private:
 
                     // Snapshot reusable shared system+tools prefix into RAM (+ optional disk) prompt cache once,
                     // so concurrent/subsequent sessions (e.g. new fx/Amp threads) restore it in ~15ms instead of recomputing.
-                    if (prompt_cache && slot.prompt.n_system >= 512 && n_tokens_start == slot.prompt.n_system &&
+                    if (prompt_cache && n_tokens_start >= 512 &&
+                        (n_tokens_start == slot.prompt.n_system || n_tokens_start == slot.n_tokens_branch) &&
                         pos_min >= 0 && !has_mtmd && slot.task->params.cache_prompt && !slot.task->is_stateless()) {
                         server_prompt prefix_prompt = slot.prompt.clone();
                         prefix_prompt.tokens.keep_first(n_tokens_start);

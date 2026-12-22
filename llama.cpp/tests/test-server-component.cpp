@@ -885,6 +885,36 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(95, true, 8, pos_min);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+
+        // nothing left the window yet, so any cut works
+        res = prompt.get_reuse(5, true, 8, 0);
+        t.assert_true("window starts at 0, no checkpoint", res.ckpt == nullptr);
+        t.assert_equal("window starts at 0, n_past", 5, res.n_past);
+    });
+
+    t.test("swa prompt cache", [&](testing & t) {
+        // a snapshot of the first 100 tokens, and a chat that shares 105 tokens but cannot go back to them
+        server_prompt_cache cache(0, 0);
+        cache.n_swa = 8;
+        for (const size_t n : { 100, 110 }) {
+            server_prompt_cache_state state;
+            state.prompt = make_prompt({});
+            state.prompt.tokens.keep_first(n);
+            cache.states.push_back(std::move(state));
+        }
+
+        llama_tokens toks;
+        for (int i = 0; i < 120; i++) {
+            toks.push_back(i < 105 ? 100 + i : 1);
+        }
+        const server_tokens input(toks, false);
+
+        int        lcp    = 0;
+        float      f_keep = 0.0f;
+        const auto it     = cache.find_better({}, -1, input, {}, lcp, f_keep);
+        t.assert_true("the snapshot is found", it == cache.states.cbegin());
+        t.assert_equal("reused tokens", 100, lcp);
+        t.assert_equal("known tokens", 105, cache.get_common_prefix(input, {}));
     });
 }
 
