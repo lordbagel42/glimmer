@@ -2486,19 +2486,24 @@ private:
 
             use_backend_sampling &= params_base.n_outputs_max_per_seq <= 1 || common_sampler_backend_complete(slot.smpl.get());
 
+            const int32_t n_prefilter = common_sampler_n_prefilter(task.params.sampling, vocab);
+
+            // with a draw that the draft can compute too, the draft guesses that token instead of the most likely one
+            // the backend cannot draw this way, but the draft gains more than the backend saves
+            const bool share_noise = n_prefilter > 0 && !params_base.speculative.draft.learn_dir.empty();
+            use_backend_sampling &= !share_noise;
+
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
                 slot.use_prefilter = false;
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
-                const int32_t n_prefilter = common_sampler_n_prefilter(task.params.sampling, vocab);
                 slot.set_prefilter(params_base.sampling.backend_sampling && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
                         n_prefilter > 0 && n_prefilter <= server_slot::N_PREFILTER);
                 if (!slot.use_prefilter) {
                     llama_set_sampler(ctx_tgt, slot.id, nullptr);
                 }
-                // the draft can then guess the token that will be drawn, instead of the most likely one
-                if (n_prefilter > 0 && !params_base.speculative.draft.learn_dir.empty()) {
+                if (share_noise) {
                     common_sampler_share_noise(slot.smpl.get());
                 }
             }

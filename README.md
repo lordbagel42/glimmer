@@ -60,6 +60,8 @@ KL divergence against the `Q8_0` model on wikitext-2 (4 x 512-token chunks, CPU)
 
 **The drafter learns while it runs** (`--spec-draft-learn`, `--spec-draft-vocab-rows`). The 80K head is only a start: every token of a prompt or of the output that has no head row gets one from the `fr120k` file and replaces the least used row. A small online model also learns from the target probabilities which candidates the target takes, and that decides the shape of the 16-node tree. The learned state is in `.draft-learn/`. Delete the directory to start again.
 
+**The drafter also knows the dice.** At temperature 1 the target draws each token at random, so a drafter that proposes the most likely token is often wrong even when it knows the exact probabilities. With learning on, the sampler takes the token with the highest `log(p) + noise(seed, position, token)` (Gumbel-max), and the drafter adds the same noise to its own guess. This draws exactly from `p`, so no text gets more or less likely. It replaces the fuzzy acceptance of `PROSE_MODE=smart` and `PROSE_MODE=fast`: set `DRAFT_LEARN=` to get that back.
+
 The extra 160 MiB is paid for by the 80K drafter head (`-120 MiB`) and `-b 512` (`-65 MiB`), so 256K context, 4 slots and DFlash2 are unchanged.
 
 ## Why these choices
