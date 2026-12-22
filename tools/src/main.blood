@@ -42,6 +42,15 @@ pub enum Command {
         @cli.Command(positional: true, help: "File with one token ID per line")
         ids: str,
     },
+    @cli.Command(help: "Compile the Blood kernels that an entry function calls to CUDA PTX")
+    Ptx {
+        @cli.Command(positional: true, help: "Directory of the Blood package")
+        package: str,
+        @cli.Command(positional: true, help: "Function that calls each kernel, such as cuda.kernels.main")
+        entry: str,
+        @cli.Command(positional: true)
+        out: str,
+    },
 }
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -56,6 +65,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Cl
                 .Lock { agent, action } => lock_command(agent, action)?,
                 .Pack { base, out, qkv, layers } => pack(base, out, qkv, layers)?,
                 .SubsetHead { input, out, ids } => subset_head(input, out, ids)?,
+                .Ptx { package, entry, out } => build_ptx(package, entry, out)?,
             }
             0
         } catch {
