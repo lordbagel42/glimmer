@@ -134,3 +134,34 @@ test "pack refuses a truncated model and writes nothing" {
         assert !std.sys.Fs.exists("/out.gguf")?
     }
 }
+
+test "host IR becomes GPU IR with its kernels, without promises that threads break" {
+    let kernels: Vec<str> = []
+    let ir = gpu_ir(r#"target triple = "x86_64-unknown-linux-gnu"
+declare hidden void @__blood_trap_bounds(ptr, i64, i64) cold noreturn
+declare hidden fastcc i64 @helper(ptr noalias) #0
+define hidden ccc void @blood_rt_exit() #0 {
+define hidden ccc void @saxpy(float %p0, ptr noalias %p1) #0 {
+attributes #0 = { nounwind "target-cpu"="x86-64" }
+attributes #1 = { cold noreturn }"#, mut kernels)
+    assert kernels == ["saxpy"]
+    assert ir == r#"target triple = "nvptx64-nvidia-cuda"
+define linkonce_odr hidden void @__blood_trap_bounds(ptr, i64, i64) cold noreturn {
+  call void @llvm.trap()
+  unreachable
+}
+declare hidden fastcc i64 @helper(ptr) #0
+define hidden ccc void @blood_rt_exit() #0 {
+define ptx_kernel void @saxpy(float %p0, ptr %p1) #0 {
+attributes #0 = { nounwind convergent }
+attributes #1 = { cold noreturn }
+"#
+}
+
+test "a symbol that the GPU does not have is named, but LLVM functions are not" {
+    let ir = r#"declare void @llvm.trap()
+@.table = internal constant [2 x i8] c"ab"
+@__blood_buf_empty = external hidden global [8 x i8], align 64
+declare hidden void @__blood_export_enter(ptr, ptr, i64) #1"#
+    assert undefined_symbols(ir) == ["__blood_buf_empty", "__blood_export_enter"]
+}

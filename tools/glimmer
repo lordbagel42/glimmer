@@ -33,4 +33,5 @@ if stale; then
   fi
   exec 9>&-
 fi
+export BLOOD="${BLOOD:-$blood/blood}"
 exec "$bin" "$@"

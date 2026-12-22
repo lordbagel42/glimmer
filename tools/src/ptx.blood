@@ -1,0 +1,97 @@
+/// Compiles Blood kernels for the GPU: Blood writes LLVM IR for the host, and LLVM turns it into PTX.
+namespace glimmer
+
+/// The live GPU is an RTX 4080. PTX 8.0 needs driver 525 or newer.
+const GPU_FLAGS: [str; 2] = ["-mcpu=sm_89", "-mattr=+ptx80"]
+
+const GPU_TRIPLE: str = "target triple = \"nvptx64-nvidia-cuda\""
+const GPU_LAYOUT: str = "target datalayout = \"e-i64:64-i128:128-v16:16-v32:32-n16:32:64\""
+
+const KERNEL_PREFIX: str = "define hidden ccc void @"
+
+/// The first global name in a line of LLVM IR that has one.
+priv fn symbol(line: str) -> str { line.split("@")[1].split("(")[0].split(" ")[0].clone() }
+
+/// Changes 1 module of host IR into IR for the GPU, and adds the names of its kernels to `kernels`.
+///
+/// - All threads share the slices, so no pointer stays `noalias`: LLVM must not keep a value across a barrier.
+/// - Every function gets `convergent` through its attribute group, because it can contain a barrier.
+/// - The GPU has no Blood runtime, so a check that fails stops the kernel without a message.
+pub fn gpu_ir(ir: str, mut kernels: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for line in ir.lines() {
+        if line.starts_with("target ") {
+            out.push(if line.contains("triple") { GPU_TRIPLE.clone() } else { GPU_LAYOUT.clone() })
+        } else if line.starts_with("attributes #") && line.contains("\"") {
+            // The quoted attributes describe an x86 processor and its stack.
+            let kept = line.split("\"")[0].clone()
+            out.push("${kept}convergent }")
+        } else if line.starts_with("declare hidden void @__blood_trap_") {
+            let head = line.replace("declare hidden", "define linkonce_odr hidden")
+            out.push("$head {\n  call void @llvm.trap()\n  unreachable\n}")
+        } else {
+            // Blood hides the symbol of a kernel only when it is `signal_safe`.
+            let text = line.replace(" noalias", "").replace("define ccc void @", KERNEL_PREFIX)
+            if text.starts_with(KERNEL_PREFIX) && !text.starts_with("${KERNEL_PREFIX}blood") {
+                kernels.push(symbol(text))
+                text = text.replace(KERNEL_PREFIX, "define ptx_kernel void @")
+            }
+            out.push(text)
+        }
+    }
+    out.push("")
+    std.text.join(out, "\n")
+}
+
+/// The functions and globals that `ir` uses but does not define.
+pub fn undefined_symbols(ir: str) -> Vec<str> {
+    [symbol(line) for line in ir.lines() if (line.starts_with("declare ") && !line.contains("@llvm."))
+        || (line.starts_with("@") && line.contains(" external "))]
+}
+
+/// Compiles all kernels that `entry` in the Blood package at `package` calls, and writes them to `out`.
+pub fn build_ptx(package: str, entry: str, out: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let blood = std.sys.Env.var_non_empty("BLOOD") ?? "blood"
+    let device = "${root()?}/cuda/device.ll"
+    let dir = "$out.ir"
+    let kernels: Vec<str> = []
+    let link: Vec<str> = ["llvm-link", "-S", "-o", "$dir/linked.ll", device]
+    try {
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.create_dir(dir)?
+        let host = "${output_of(["realpath", dir.clone()])?}/host"
+        let cmd = command(["env", "BLOOD_CPU=generic", blood, "build", entry.clone(), "--emit", "ir", "-o", host.clone()])
+        cmd.cwd = package.clone()
+        let built = run(cmd)?
+        if !exited_zero(built.status) { fail Stop { message: built.stderr } }
+        for file in std.sys.Fs.list(host)? {
+            // The program entry and the runtime are for the host only.
+            if !file.name.ends_with(".ll") || file.name.ends_with("-entry.ll") || file.name.ends_with("-rt.ll") { continue }
+            let path = "$dir/${file.name}"
+            let ir = gpu_ir(std.sys.Fs.read_text("$host/${file.name}")?, mut kernels)
+            std.sys.Fs.write(path, std.bytes.of_str(ir))?
+            link.push(path)
+        }
+        if kernels.is_empty() { fail Stop { message: "$entry calls no kernel: mark one with @c_fn(\"NAME\", signal_safe: true)" } }
+        let _ = output_of(link)?
+        let _ = output_of([
+            "opt", "-S", "-passes=internalize,globaldce,default<O3>",
+            "-internalize-public-api-list=${std.text.join(kernels, ",")}",
+            GPU_FLAGS[0], GPU_FLAGS[1], "-o", "$dir/kernels.ll", "$dir/linked.ll",
+        ])?
+        let missing = undefined_symbols(std.sys.Fs.read_text("$dir/kernels.ll")?)
+        if missing.contains("__blood_export_enter") {
+            fail Stop { message: "a kernel is not marked `signal_safe: true`: @c_fn(\"NAME\", signal_safe: true)" }
+        }
+        if !missing.is_empty() {
+            fail Stop { message: "the kernels use what the GPU does not have, such as heap memory: ${std.text.join(missing, ", ")}" }
+        }
+        let _ = output_of(["llc", "-O3", GPU_FLAGS[0], GPU_FLAGS[1], "-o", out.clone(), "$dir/kernels.ll"])?
+        std.sys.Fs.remove_tree(dir)?
+    } catch {
+        std.sys.IoError { path, kind } => fail Stop { message: "$path: ${kind.message()}" },
+        std.Malformed { .. } => fail Stop { message: "$dir: the IR is not UTF-8" },
+        Stop { message } => fail Stop { message },
+    }
+    say("$out: ${std.text.join(kernels, ", ")}")?
+}
