@@ -56,6 +56,27 @@ blood check && blood lint && blood test
 
 Blood is pre-alpha, and each release can break the source. To change the version, edit `version` and `sha256` in `tools/glimmer`, run `blood pkg update`, and run the tests again. Read `share/skill/SKILL.md` in the compiler directory before you write Blood.
 
+## GPU kernels in Blood
+
+Blood has no GPU target. `tools/glimmer ptx PACKAGE ENTRY OUT` takes the LLVM IR that Blood writes for the host, changes it for the GPU, and compiles it to PTX with `llvm-link`, `opt` and `llc`. No CUDA toolkit is necessary. `cuda/` has the device functions (`src/device.blood`, `device.ll`), the host driver (`src/driver.blood`) and example kernels with a test against the CPU.
+
+An orb can compile kernels but not run them. On LEGION, hold the `legion` lock and run:
+
+```sh
+mkdir -p build/cuda
+tools/glimmer ptx cuda cuda.kernels.main build/cuda/kernels.ptx
+(cd cuda && blood build cuda.main -o ../build/cuda/cuda-check)
+flock -o /tmp/glimmer-gpu.lock build/cuda/cuda-check build/cuda/kernels.ptx
+```
+
+Rules for a kernel:
+
+- Mark it `@c_fn("name", signal_safe: true)`, add the name to `ffi.symbols`, and call it from the entry function.
+- Do not allocate memory. The compiler stops and names what the GPU does not have.
+- Pass records or slices to `cuda.Gpu` functions. Blood refuses a `mut` array there.
+- A failed bounds or overflow check stops the kernel, and CUDA reports an error on the host. The context of that process is then unusable.
+- To add a device function, declare it in `device.blood` and define it in `device.ll`.
+
 ## GitHub branches
 
 Use `main` for the source that the runner may install. Use a feature branch for work that is not ready for the runner. The `locks` branch holds only the work locks; do not merge or delete it. Push without a request for approval. Do not rewrite `main` history.

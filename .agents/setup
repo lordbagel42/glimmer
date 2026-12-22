@@ -3,7 +3,7 @@ set -euo pipefail
 
 if command -v apt-get >/dev/null; then
   missing=()
-  for package in build-essential clang cmake ninja-build ccache libssl-dev python3; do
+  for package in build-essential clang llvm cmake ninja-build ccache libssl-dev python3; do
     if [[ $(dpkg-query -W -f='${Status}' "$package" 2>/dev/null) != 'install ok installed' ]]; then
       missing+=("$package")
     fi
