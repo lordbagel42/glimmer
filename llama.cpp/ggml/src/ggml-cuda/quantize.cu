@@ -770,7 +770,7 @@ template <mmq_q8_1_ds_layout ds_layout, bool wmma>
 static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, int4 * yg, const int iu, const int g) {
     // the 32 values of a sub-block are held by 8 threads
     float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
-    amax = warp_reduce_max<8>(amax);
+    amax = warp_reduce_max<ds_layout == MMQ_Q8_1_DS_LAYOUT_D1 ? 32 : 8>(amax);
 
     const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
     mmq_i8x4 q;
@@ -780,8 +780,9 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     q.w = roundf(xi.w*d_inv);
     const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
 
+    constexpr bool float_d = ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 || ds_layout == MMQ_Q8_1_DS_LAYOUT_D1;
     [[maybe_unused]] float sum = 0.0f;
-    if constexpr (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+    if constexpr (!float_d) {
         sum = d*warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
     }
 
@@ -792,7 +793,7 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         ggml_cuda_memcpy_1<4>((int *) yg + (s*MMQ_FEW_WMMA_NCOLS + g)*8 + k/4, &q);
         if (k == 0) {
             int * ds = (int *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + (s*2 + g % 2)*8 + g/2;
-            if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+            if constexpr (float_d) {
                 *(float *) ds = d;
             } else {
                 *(half2 *) ds = make_half2(d, sum);
@@ -801,10 +802,14 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         return;
     }
 
-    ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+    if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D1) {
+        ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + k/8) + 2*(s % 2) + (k % 8)/4, &q);
+    } else {
+        ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
+    }
     if (k == 0) {
         int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
-        if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
+        if constexpr (float_d) {
             ((float *) ds)[2*(s % 2) + g % 2] = d;
         } else {
             ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(d, sum);
@@ -1112,6 +1117,13 @@ static void quantize_mmq_few_q8_1_launch(
             ggml_cuda_kernel_launch(quantize_mmq_few_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_DS4, wmma, false>, launch_params,
                 x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2);
             break;
+        case MMQ_Q8_1_DS_LAYOUT_D1:
+            if constexpr (!wmma) {
+                ggml_cuda_kernel_launch(quantize_mmq_few_q8_1<src_t, MMQ_Q8_1_DS_LAYOUT_D1, false, false>, launch_params,
+                    x, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2);
+                break;
+            }
+            [[fallthrough]];
         default:
             GGML_ABORT("fatal error");
     }

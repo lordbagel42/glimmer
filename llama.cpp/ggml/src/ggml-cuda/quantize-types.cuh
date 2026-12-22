@@ -216,6 +216,7 @@ enum mmq_q8_1_ds_layout {
     MMQ_Q8_1_DS_LAYOUT_D4,
     MMQ_Q8_1_DS_LAYOUT_DS4,
     MMQ_Q8_1_DS_LAYOUT_D2S6,
+    MMQ_Q8_1_DS_LAYOUT_D1, // few-row MMQ only: D4 with the same d for 4 sub-blocks
 };
 
 static constexpr int QK8_1_MMQ  = 4*QK8_1;

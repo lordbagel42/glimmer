@@ -7,6 +7,7 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+#include "mmq-lut.cuh"
 #include "mmvq.cuh"
 #include "quantize.cuh"
 #include "vecdotq.cuh"
@@ -52,16 +53,24 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
     }
 }
 
+// These types use the decoders of mmq-lut.cuh, the MMAs of 128 values add up in integers. The MUL_MAT_ID quantizer has no src1 layout for this.
+static constexpr __host__ __device__ bool mmq_few_use_lut(const ggml_type type, const bool has_ids) {
+    return !has_ids && (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S);
+}
+
 // Q4_K and Q5_K also need the src1 sums for their mins.
-static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const ggml_type type) {
+static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const ggml_type type, const bool has_ids = true) {
+    if (mmq_few_use_lut(type, has_ids)) {
+        return MMQ_Q8_1_DS_LAYOUT_D1;
+    }
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
 }
 
-// Units of 256 values per ring stage: 1 for Q6_K, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
+// Units of 256 values per ring stage: 1 for Q6_K, IQ2_XS and IQ3_S (fewer registers, so that more blocks fit into an SM), 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
 // F8_E4M3: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
 static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
+    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
 // A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
@@ -90,13 +99,19 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     return mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
-static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    const int lut_bytes = type == GGML_TYPE_IQ2_XS ? 512*8 : (type == GGML_TYPE_IQ2_XXS ? 256*8 : (type == GGML_TYPE_IQ3_S ? 512*4 : 0));
+static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool has_ids, const bool fp4) {
+    int lut_bytes = type == GGML_TYPE_IQ2_XS ? 512*8 : (type == GGML_TYPE_IQ2_XXS ? 256*8 : (type == GGML_TYPE_IQ3_S ? 512*4 : 0));
+    if (mmq_few_use_lut(type, has_ids)) {
+        lut_bytes = type == GGML_TYPE_IQ2_XS ? sizeof(mmq_lut_src0<GGML_TYPE_IQ2_XS>::lut_t) : sizeof(mmq_lut_src0<GGML_TYPE_IQ3_S>::lut_t);
+    }
     return MMQ_FEW_NWARPS*mmq_few_nstages(type)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4)) + lut_bytes;
 }
 
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
-static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
+static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type, const int ncg) {
+    if (ncg != 2) {
+        return ncg > 2 && mmq_few_use_lut(type, false);
+    }
     return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
            type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4;
@@ -129,6 +144,23 @@ static __device__ __forceinline__ void mmq_few_load_y(mmq_few_y_frag & yf, const
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         yf.ds[j] = y[4*WARP_SIZE + 4*(threadIdx.x % 4) + j];
+    }
+}
+
+// The src1 fragments of a lane with the layout D1.
+struct mmq_few_y_lut {
+    int4   qs[4];
+    float2 d[2];
+};
+
+static __device__ __forceinline__ void mmq_few_load_y(mmq_few_y_lut & yf, const int4 * y) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        yf.qs[j] = y[j*WARP_SIZE + threadIdx.x];
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        yf.d[h] = *(const float2 *) (y + 4*WARP_SIZE + 4*(threadIdx.x % 4) + 2*h);
     }
 }
 
@@ -623,6 +655,55 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq3_s(const char * const 
     mmq_few_add_scaled(sum, d, sum_d);
 }
 
+template <ggml_type type, int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_lut(const char * const (&x)[2], const mmq_few_y_lut (&yf)[ncg], float (&sum)[ncg][4], const void * lut) {
+    using src0_t  = mmq_lut_src0<type>;
+    using block_t = typename src0_t::block_t;
+
+    float d[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        d[r] = __half2float(((const block_t *) x[r])->d) * src0_t::d_scale;
+    }
+
+    float sum_d[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        tile<16, 8, int> C[ncg];
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                C[c].x[l] = __float_as_int(MMQ_LUT_BIAS);
+            }
+        }
+#pragma unroll
+        for (int s = 4*h; s < 4*h + 4; ++s) {
+            tile<16, 8, int> A;
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                mmq_lut_decode((const block_t *) x[r], (const typename src0_t::lut_t *) lut, s, A.x[r], A.x[2 + r]);
+            }
+#pragma unroll
+            for (int c = 0; c < ncg; ++c) {
+                const int4 q = yf[c].qs[s/2];
+                tile<8, 8, int> B;
+                B.x[0] = s % 2 == 0 ? q.x : q.z;
+                B.x[1] = s % 2 == 0 ? q.y : q.w;
+                mma(C[c], A, B);
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                sum_d[c][l] += (__int_as_float(C[c].x[l]) - MMQ_LUT_BIAS) * (l % 2 == 0 ? yf[c].d[h].x : yf[c].d[h].y);
+            }
+        }
+    }
+    mmq_few_add_scaled(sum, d, sum_d);
+}
+
 // The doubled E2M1 values of the 4 nibbles in the low 16 bits of q as int8, like get_int_from_table_16.
 static __device__ __forceinline__ int mmq_few_e2m1_x4(const int q) {
     const uint32_t * table32 = (const uint32_t *) kvalues_fp4;
@@ -839,7 +920,8 @@ static __global__ void mul_mat_q_few(
     static_assert(type != GGML_TYPE_F8_E4M3 || !has_ids, "F8_E4M3 is only supported for MUL_MAT");
 
     constexpr bool f16_y = type == GGML_TYPE_F8_E4M3; // FP16 src1
-    using y_frag_t = std::conditional_t<fp4, mmq_few_y_fp4, std::conditional_t<f16_y, mmq_few_y_f16, mmq_few_y_frag>>;
+    constexpr bool lut   = mmq_few_use_lut(type, has_ids);
+    using y_frag_t = std::conditional_t<fp4, mmq_few_y_fp4, std::conditional_t<f16_y, mmq_few_y_f16, std::conditional_t<lut, mmq_few_y_lut, mmq_few_y_frag>>>;
     constexpr int y_int4 = fp4 ? MMQ_FEW_FP4_INT4 : (f16_y ? MMQ_FEW_F16_INT4 : MMQ_FEW_Q8_1_INT4);
 
     constexpr int  unit_size    = mmq_few_unit_size(type);
@@ -856,7 +938,14 @@ static __global__ void mul_mat_q_few(
     extern __shared__ char data_mmq_few[];
     char * ring = data_mmq_few + threadIdx.y*nstages*nbytes_stage;
     uint2 * s_grid = nullptr;
-    if constexpr (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS) {
+    if constexpr (lut) {
+        s_grid = (uint2 *) (data_mmq_few + nwarps*nstages*nbytes_stage);
+#pragma unroll
+        for (int i = threadIdx.y*warp_size + threadIdx.x; i < 512; i += nwarps*warp_size) {
+            mmq_lut_init((typename mmq_lut_src0<type>::lut_t *) s_grid, i);
+        }
+        __syncthreads();
+    } else if constexpr (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS) {
         s_grid = (uint2 *) (data_mmq_few + nwarps*nstages*nbytes_stage);
         constexpr int ngrid = type == GGML_TYPE_IQ2_XS ? 512 : 256;
         const uint2 * g_src = (const uint2 *) (type == GGML_TYPE_IQ2_XS ? iq2xs_grid : iq2xxs_grid);
@@ -1016,6 +1105,8 @@ static __global__ void mul_mat_q_few(
                     mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[k], sum[m]);
                 } else if constexpr (f16_y) {
                     mmq_few_vec_dot_f8<ncg>(xr, yf[k], sum[m]);
+                } else if constexpr (lut) {
+                    mmq_few_vec_dot_lut<type, ncg>(xr, yf[k], sum[m], s_grid);
                 } else {
                     mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m], s_grid);
                 }
@@ -1452,7 +1543,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     GGML_ASSERT(nunits % mmq_few_nunits_stage(type, ncg, nmt, fp4) == 0);
 
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
+    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, has_ids, fp4);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
 
     const bool x_is_constant = mmq_few_is_constant(src0);
@@ -1473,28 +1564,28 @@ static int mmq_few_ncg(const int64_t ncols) {
     return (ncols + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
 }
 
-// With 2 column groups, 32-row tiles halve the src1 loads per src0 byte. With 3 column groups they spill registers.
+// With 2 column groups, 32-row tiles halve the src1 loads per src0 byte. With 3 column groups they spill registers, except with the decoders of mmq-lut.cuh.
 // With 4-bit src1 (fp4) there are few src1 loads per unit and the 32-row tiles are slower.
 static int mmq_few_nmt(const ggml_type type, const int ncg, const int64_t nrows_x, const int64_t ncols_x, const bool fp4) {
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
-    // For long-K or moderate-M IQ2/IQ3 matrices (ffn_down K>=12288, attn_qkv M=8448, attn_o M=6656), nmt=1 enables nunits_stage=2 and 2x more blocks
-    if ((type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ3_S) &&
+    // For long-K or moderate-M IQ2_XXS and IQ3_S matrices (K>=12288 or M<=8448), nmt=1 has 2x more blocks
+    if ((type == GGML_TYPE_IQ2_XXS || (type == GGML_TYPE_IQ3_S && ncg == 2)) &&
         (ncols_x >= 12288 || nrows_x <= 8448) && nrows_x < int64_t(nsm)*8*MMQ_FEW_NROWS) {
         return 1;
     }
-    return mmq_few_tall_supported(type) && !fp4 && ncg == 2 && nrows_x >= int64_t(nsm)*2*MMQ_FEW_NROWS ? 2 : 1;
+    return mmq_few_tall_supported(type, ncg) && !fp4 && nrows_x >= int64_t(nsm)*2*MMQ_FEW_NROWS ? 2 : 1;
 }
 
-template <ggml_type type, bool fp4>
+template <ggml_type type, int ncg, bool fp4>
 static void launch_mul_mat_q_few_tall(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream) {
-    if constexpr (mmq_few_tall_supported(type) && !fp4) {
-        if (mmq_few_nmt(type, 2, src0->ne[1], src0->ne[0], fp4) == 2) {
-            launch_mul_mat_q_few<type, 2, 2, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+    if constexpr (mmq_few_tall_supported(type, ncg) && !fp4) {
+        if (mmq_few_nmt(type, ncg, src0->ne[1], src0->ne[0], fp4) == 2) {
+            launch_mul_mat_q_few<type, ncg, 2, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             return;
         }
     }
-    launch_mul_mat_q_few<type, 2, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+    launch_mul_mat_q_few<type, ncg, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
 }
 
 template <ggml_type type, bool fp4 = false>
@@ -1513,13 +1604,13 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
             launch_mul_mat_q_few<type, 1, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         case 2:
-            launch_mul_mat_q_few_tall<type, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+            launch_mul_mat_q_few_tall<type, 2, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         case 3:
-            launch_mul_mat_q_few<type, 3, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+            launch_mul_mat_q_few_tall<type, 3, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         case 4:
-            launch_mul_mat_q_few<type, 4, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+            launch_mul_mat_q_few_tall<type, 4, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -1714,7 +1805,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
         const int64_t n_int4 = int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4;
         const size_t  n_bytes = (size_t) n_int4 * sizeof(int4);
-        const mmq_q8_1_ds_layout ds_layout = mmq_few_ds_layout(src0->type);
+        const mmq_q8_1_ds_layout ds_layout = mmq_few_ds_layout(src0->type, false);
         const bool is_nvfp4 = (src0->type == GGML_TYPE_NVFP4);
         const bool can_cache = (ctx.curr_stream_no == 0 && ctx.mmq_few_cache_buf != nullptr && n_bytes <= ctx.mmq_few_cache_cap);
         if (can_cache &&
@@ -1862,8 +1953,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_Q6_K:   return 4;
         case GGML_TYPE_Q8_0:   return 5;
         case GGML_TYPE_IQ2_XXS: return 4;
-        case GGML_TYPE_IQ2_XS: return 4;
-        case GGML_TYPE_IQ3_S:  return 5;
+        case GGML_TYPE_IQ2_XS: return 1;
+        case GGML_TYPE_IQ3_S:  return 2;
         case GGML_TYPE_IQ4_XS: return 6;
         default:               return 0;
     }
