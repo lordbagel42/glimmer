@@ -1,0 +1,42 @@
+/// What a kernel can do that the host cannot. The code of each function is in `device.ll`.
+///
+/// A kernel is a `@c_fn("name", signal_safe: true) pub fn name(...) needs { Gpu }`. `signal_safe` makes a
+/// failed check stop the kernel, because the GPU has no Blood runtime to report it.
+///
+/// All threads get the same `mut` slices, although Blood treats each one as the only owner. Threads must write
+/// different elements, or use `atomic_add`. After `barrier`, a thread sees what the others in its block wrote.
+namespace cuda
+
+/// Registers of 1 thread: a part of a matrix that the 32 threads of a warp hold together.
+@repr(C) @derive(Copy)
+pub struct Quad { pub a: i32, pub b: i32, pub c: i32, pub d: i32 }
+
+@repr(C) @derive(Copy)
+pub struct Pair { pub a: i32, pub b: i32 }
+
+pub extern service Gpu {
+    /// The number of this thread in its block, and how many threads the block has.
+    fn thread() -> u32 = "blood_cuda_thread"
+    fn threads() -> u32 = "blood_cuda_threads"
+    /// The position of this block in the grid.
+    fn block_x() -> u32 = "blood_cuda_block_x"
+    fn block_y() -> u32 = "blood_cuda_block_y"
+    /// Waits for all threads of the block.
+    fn barrier() = "blood_cuda_barrier"
+    /// `a * b + c` with 1 rounding.
+    fn fma(a: f32, b: f32, c: f32) -> f32 = "blood_cuda_fma"
+    /// Adds `value` to `p[index]` and returns the old value.
+    fn atomic_add(mut p: [i32], index: u64, value: i32) -> i32 = "blood_cuda_atomic_add"
+
+    /// The 16 KiB that the threads of a block share. `at` is a byte offset, aligned to the size of the access.
+    fn shared_load(at: u32) -> i32 = "blood_cuda_shared_load"
+    fn shared_store(at: u32, value: i32) = "blood_cuda_shared_store"
+    /// Copies 16 bytes from `from[index]`, which must be aligned to 16 bytes.
+    fn shared_copy16(at: u32, from: [i8], index: u64) = "blood_cuda_shared_copy16"
+
+    /// Each group of 8 threads loads one 8x8 matrix of 16-bit values from shared memory. `at` is the row of this thread.
+    fn ldmatrix_x4(at: u32, mut out: Quad) = "blood_cuda_ldmatrix_x4"
+    fn ldmatrix_x2(at: u32, mut out: Pair) = "blood_cuda_ldmatrix_x2"
+    /// `c += a * b` on the tensor cores of a warp: `a` is 16x32 bytes, `b` is 32x8 bytes, `c` is 16x8 `i32`.
+    fn mma_s8(a: Quad, b: Pair, mut c: Quad) = "blood_cuda_mma_s8"
+}

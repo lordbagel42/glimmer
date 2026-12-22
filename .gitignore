@@ -1,6 +1,7 @@
 /.amp/in/
 /.amp/portals/*
 /build/
+/cuda/.blood/
 /tools/.blood/
 /models
 /.kv-cache/
