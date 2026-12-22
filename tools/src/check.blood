@@ -1,4 +1,4 @@
-/// Builds the CPU server and runs the tests that need no model.
+/// Builds the CPU server, runs the tests that need no model, and compiles the Blood kernels.
 namespace glimmer
 
 /// The memory that one compiler process may need.
@@ -10,7 +10,7 @@ pub fn build_jobs(cores: u64, memory_max: str) -> u64 {
     std.num.max(1, std.num.min(6, std.num.min(cores, slots)))
 }
 
-pub fn check_cpu() needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Stop } {
+pub fn check_cpu() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let dir = root()?
     let build = "$dir/build/orb"
     let jobs = match std.sys.Env.var_non_empty("CMAKE_BUILD_PARALLEL_LEVEL") {
@@ -35,4 +35,5 @@ pub fn check_cpu() needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { St
         "ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error",
         "-R", "^(test-chat|test-grammar-parser)$",
     ])?
+    build_ptx("$dir/cuda", "cuda.kernels.main", "$dir/build/kernels.ptx")?
 }

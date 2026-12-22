@@ -18,4 +18,5 @@ To take the attention rows of some layers from a second model, add `--qkv MODEL 
 - `subset-head IN OUT ids.txt` keeps chosen rows of the DFlash2 FR-Spec head. `ids.txt` has one target token ID per line, and the count of rows must be a multiple of 256.
 - `deploy new.env` copies `new.env` to `service.env`, restarts the service when the slots are idle, and rolls back if the service does not become healthy. It needs the `legion` lock.
 - `lock` shows, takes and frees the work locks that all threads share. See [AGENTS.md](../AGENTS.md#work-locks).
+- `ptx PACKAGE ENTRY OUT` compiles GPU kernels that are written in Blood. See [AGENTS.md](../AGENTS.md#gpu-kernels-in-blood).
 - `start`, `stop`, `sync` and `check` are in the [main README](../README.md).
