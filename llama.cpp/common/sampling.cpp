@@ -7,6 +7,8 @@
 
 #include "ggml.h"
 
+#include "../src/llama-ext.h"
+
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -131,9 +133,10 @@ struct common_sampler {
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
-        const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
-        const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+    // full: read the whole vocabulary, also if a backend sampler already reduced it
+    void set_logits(struct llama_context * ctx, int idx, bool full = false) {
+        const float *       sampled_probs  = full ? nullptr : llama_get_sampled_probs_ith (ctx, idx);
+        const float *       sampled_logits = full ? nullptr : llama_get_sampled_logits_ith(ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
 
         const llama_model * model = llama_get_model(ctx);
@@ -154,7 +157,7 @@ struct common_sampler {
                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
             }
         } else {
-            const auto * logits = llama_get_logits_ith(ctx, idx);
+            const auto * logits = llama_get_raw_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
@@ -603,6 +606,65 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
     }
 }
 
+int32_t common_sampler_n_prefilter(const struct common_params_sampling & params, const struct llama_vocab * vocab) {
+    if (params.mirostat != 0 || params.top_k <= 0) {
+        return 0;
+    }
+
+    // everything before the top-k may only lower the logits of a few tokens
+    int32_t n_lowered = 0;
+    for (const auto & bias : params.logit_bias) {
+        if (bias.bias > 0.0f) {
+            return 0;
+        }
+        ++n_lowered;
+    }
+    int32_t n_suppress = 0;
+    llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    n_lowered += n_suppress;
+
+    for (const auto & type : params.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (params.penalty_last_n < 0 || params.penalty_repeat < 1.0f || params.penalty_freq < 0.0f || params.penalty_present < 0.0f) {
+                    return 0;
+                }
+                if (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f) {
+                    n_lowered += params.penalty_last_n;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (params.dry_multiplier != 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (params.top_n_sigma > 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                return params.top_k + n_lowered;
+            default:
+                // needs the whole distribution
+                return 0;
+        }
+    }
+    return 0;
+}
+
+bool common_sampler_backend_complete(const struct common_sampler * gsmpl) {
+    const auto & params = gsmpl->params;
+
+    // the penalties depend on the tokens before each output, which differ between the branches of a tree
+    const bool penalties = params.penalty_last_n != 0 && (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f);
+    return !penalties || std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_PENALTIES) == params.samplers.end();
+}
+
+bool common_sampler_needs_raw_logits(const struct common_sampler * gsmpl) {
+    return gsmpl && (gsmpl->grmr || gsmpl->rbudget);
+}
+
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return nullptr;
@@ -624,7 +686,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    const bool constrained = (grammar_first && grammar_should_apply(gsmpl)) ||
+        (rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING);
+
+    gsmpl->set_logits(ctx, idx, constrained);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
@@ -678,7 +743,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
-    gsmpl->set_logits(ctx, idx);
+    gsmpl->set_logits(ctx, idx, true);
 
     llama_sampler_apply(rbudget,  &cur_p);
 

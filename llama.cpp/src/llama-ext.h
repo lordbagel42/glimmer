@@ -209,6 +209,12 @@ LLAMA_API const char * llama_model_decision_label(const struct llama_model * mod
 // Calibration table of a decision model ("<arch>.decision.calibration.<name>"): raw, calibrated, raw, calibrated, ...; empty if none
 LLAMA_API std::vector<float> llama_model_decision_calibration(const struct llama_model * model, const char * name);
 
+// also copy the raw logits to the host for outputs that a backend sampler handles, off by default
+LLAMA_API void llama_set_raw_logits(struct llama_context * ctx, bool value);
+
+// the raw logits of an output, also if a backend sampler handled it; llama_get_logits_ith() returns the sampled logits then
+LLAMA_API const float * llama_get_raw_logits_ith(struct llama_context * ctx, int32_t i);
+
 //
 // model/context data extraction
 //

@@ -2060,6 +2060,10 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     return true;
 }
 
+void llama_context::set_raw_logits(bool value) {
+    raw_logits = value;
+}
+
 void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
     LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
 
@@ -2758,7 +2762,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
 
         // extract logits
-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
+        if (logits.data && t_logits && n_outputs > 0 && (raw_logits || needs_raw_logits(ubatch, sampling.samplers))) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
             GGML_ASSERT(backend_res != nullptr);
             GGML_ASSERT(logits.data != nullptr);
@@ -5186,6 +5190,16 @@ float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
     ctx->synchronize();
 
     return ctx->get_embeddings_span(span);
+}
+
+void llama_set_raw_logits(llama_context * ctx, bool value) {
+    ctx->set_raw_logits(value);
+}
+
+const float * llama_get_raw_logits_ith(llama_context * ctx, int32_t i) {
+    ctx->synchronize();
+
+    return ctx->get_logits_ith(i);
 }
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {

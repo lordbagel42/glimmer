@@ -4499,7 +4499,13 @@ bool llama_sampler_try_batch_2d(
         }
     }
     if (!has_dist) {
-        return false;
+        // a lone top-k is done already, any other chain without a token goes the slow way
+        if (llama_sampler_chain_n(smpl) != 1) {
+            return false;
+        }
+        *out_cands_2d  = cands_2d;
+        *out_logits_2d = logits_2d;
+        return true;
     }
 
     const int64_t k      = logits_2d->ne[0];

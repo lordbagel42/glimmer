@@ -473,6 +473,22 @@ struct server_slot {
 
     common_sampler_ptr smpl;
 
+    // backend sampler for requests that sample on the CPU: a top-k, so that the CPU does not read the whole vocabulary
+    static constexpr int32_t N_PREFILTER = 384;
+    llama_sampler_ptr smpl_prefilter;
+    bool              use_prefilter = false;
+
+    void set_prefilter(bool value) {
+        if (value && !smpl_prefilter) {
+            smpl_prefilter.reset(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+            llama_sampler_chain_add(smpl_prefilter.get(), llama_sampler_init_top_k(N_PREFILTER));
+        }
+        // attaching a sampler makes the context reserve its graphs again, so it stays attached between requests
+        if (value != use_prefilter) {
+            use_prefilter = llama_set_sampler(ctx_tgt, id, value ? smpl_prefilter.get() : nullptr) && value;
+        }
+    }
+
     llama_token sampled; // in speculative mode, this is the last accepted token
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
@@ -542,7 +558,9 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        if (!use_prefilter) {
+            llama_set_sampler(ctx_tgt, id, nullptr);
+        }
 
         // clear alora start
         alora_invocation_start = -1;
@@ -2467,10 +2485,18 @@ private:
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
             // TODO: tmp until backend sampling is fully implemented
+            use_backend_sampling &= params_base.n_outputs_max_per_seq <= 1 || common_sampler_backend_complete(slot.smpl.get());
+
             if (use_backend_sampling) {
+                slot.use_prefilter = false;
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
             } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                const int32_t n_prefilter = common_sampler_n_prefilter(task.params.sampling, vocab);
+                slot.set_prefilter(params_base.sampling.backend_sampling && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS &&
+                        n_prefilter > 0 && n_prefilter <= server_slot::N_PREFILTER);
+                if (!slot.use_prefilter) {
+                    llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                }
             }
             {
                 const int32_t n_seq_max = (int32_t) llama_n_seq_max(ctx_tgt);
@@ -2489,6 +2515,7 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            slot.set_prefilter(false);
             slot.smpl.reset();
         }
 
@@ -5486,6 +5513,9 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         const int64_t t_dec0 = ggml_time_us();
+        llama_set_raw_logits(ctx_tgt, std::any_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return slot.is_processing() && slot.use_prefilter && common_sampler_needs_raw_logits(slot.smpl.get());
+        }));
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {

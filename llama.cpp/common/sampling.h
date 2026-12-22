@@ -52,6 +52,17 @@ void                    common_sampler_copy  (const struct common_sampler * src,
 // arguments can be nullptr to skip printing
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl);
 
+// Number of best raw candidates that always contain every token the sampler can choose, 0 if there is no such small set.
+// With a backend sampler that only takes this top-k, the sampler reads those instead of the whole vocabulary.
+// A grammar or a reasoning budget can still need the whole vocabulary: see common_sampler_needs_raw_logits
+int32_t common_sampler_n_prefilter(const struct common_params_sampling & params, const struct llama_vocab * vocab);
+
+// whether the backend can run the whole chain when a sequence has several outputs per batch, as in speculative decoding
+bool common_sampler_backend_complete(const struct common_sampler * gsmpl);
+
+// whether llama_set_raw_logits() must be on while the prefilter is used
+bool common_sampler_needs_raw_logits(const struct common_sampler * gsmpl);
+
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
