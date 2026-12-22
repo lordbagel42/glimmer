@@ -7104,6 +7104,27 @@ int glimmer_count_loop(const json & messages) {
     return same >= 3 || same_reasoning >= 2 ? same : 0;
 }
 
+// after many client tool calls the model can plan "Need glimmer_done" and still call a client tool, again and again:
+// true when the last 3 tool steps have the same reasoning and it names glimmer_done
+bool glimmer_is_stuck_finishing(const json & messages) {
+    std::string reasoning;
+    int same = 0;
+    for (size_t i = messages.size(); i-- > 0 && same < 3;) {
+        const auto & message = messages[i];
+        const std::string role = message.value("role", "");
+        if (role == "tool") {
+            continue;
+        }
+        const std::string text = role == "assistant" ? message.value("reasoning_content", json()).dump() : "";
+        if (text.find("glimmer_done") == std::string::npos || (same > 0 && text != reasoning)) {
+            return false;
+        }
+        reasoning = text;
+        ++same;
+    }
+    return same == 3;
+}
+
 int64_t glimmer_budget_remaining(const glimmer_persistent_session & session) {
     if (session.work_until == glimmer_clock::time_point{}) {
         return 0;
@@ -7184,6 +7205,7 @@ struct glimmer_persistent_turn {
     bool sent_intro = false;
     bool checked = false;
     bool final_pass = false;
+    bool finishing = false;  // the passes may call only glimmer_done
     int errors = 0;          // failed passes in a row
     int idle_passes = 0;     // passes in a row that only read the clock
     size_t idle_from = 0;    // messages index where the last idle pass begins
@@ -7318,7 +7340,12 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
         " (" + std::to_string(clock["work_budget_remaining_seconds"].get<int64_t>() / 60) + " minutes remain).";
     if (last_role == "tool") {
         std::string note = budget_note.empty() ? "" : budget_note + " Continue the task. Do not mention this note.";
-        if (const int count = glimmer_count_loop(turn->messages); count > 0) {
+        if (glimmer_budget_remaining(turn->session) == 0 && glimmer_is_stuck_finishing(turn->messages)) {
+            SRV_WRN("%s", "Persistent task wants to finish but keeps calling client tools, forcing glimmer_done\n");
+            turn->finishing = true;
+            note += " You decided to finish, so this step can only call glimmer_done. Put the complete final answer for the user in it: "
+                "what you found or made, and what is still open or uncertain. Do not mention this note.";
+        } else if (const int count = glimmer_count_loop(turn->messages); count > 0) {
             SRV_WRN("Persistent task repeats a tool step, count = %d\n", count);
             note += " You are repeating yourself. You already made this exact call " + std::to_string(count) +
                 " times in this task and got the same result each time. The result will not change. "
@@ -7456,6 +7483,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                 input["messages"] = turn->messages;
                 if (!turn->final_pass) {
                     input["tools"] = turn->tools;
+                    if (turn->finishing) {
+                        input["tool_choice"] = {{"type", "function"}, {"function", {{"name", "glimmer_done"}}}};
+                    }
                 } else {
                     input.erase("tool_choice");
                 }
