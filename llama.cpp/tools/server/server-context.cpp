@@ -7146,6 +7146,7 @@ struct glimmer_persistent_turn {
     glimmer_clock::time_point wait_until{};
     bool done = false;
     std::string last_text;
+    size_t reasoning_sent = 0; // bytes of this pass's reasoning already streamed
     common_chat_msg answer;
     std::string finish = "length";
     std::string reason;
@@ -7169,9 +7170,10 @@ struct glimmer_persistent_turn {
 
     std::string final_sse() const {
         std::string out;
-        common_chat_msg empty;
-        empty.role = "assistant";
-        for (const auto & diff : common_chat_msg_diff::compute_diffs(empty, answer)) {
+        common_chat_msg sent;
+        sent.role = "assistant";
+        sent.reasoning_content = answer.reasoning_content; // streamed while it was generated
+        for (const auto & diff : common_chat_msg_diff::compute_diffs(sent, answer)) {
             out += format_oai_sse(chunk(server_chat_msg_diff_to_json_oaicompat(diff)));
         }
         auto end = chunk(json::object(), finish);
@@ -7258,11 +7260,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
         turn->base.erase("reasoning_effort");
         turn->base.erase("reasoning");
     }
-    turn->tools = body.contains("tools") && body["tools"].is_array() ? body["tools"] : json::array();
-    for (const auto & tool : glimmer_server_tools()) {
     if (!turn->base.contains("reasoning_effort") && !turn->base.contains("reasoning")) {
         turn->base["reasoning_effort"] = "xhigh"; // the highest level that Muse accepts
     }
+    turn->tools = body.contains("tools") && body["tools"].is_array() ? body["tools"] : json::array();
+    for (const auto & tool : glimmer_server_tools()) {
         turn->tools.push_back(tool);
     }
     const auto clock = glimmer_clock_json(turn->session);
@@ -7314,7 +7316,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
         const auto expired = [&] { return glimmer_clock::now() >= hard_stop; };
         const auto progress = [&](const std::string & text) {
             if (turn->stream && !text.empty()) {
-                out = format_oai_sse(turn->chunk({{"reasoning_content", text + "\n\n"}}));
+                out += format_oai_sse(turn->chunk({{"reasoning_content", text + "\n\n"}}));
             }
         };
         const auto terminate = [&](const char * why, const char * finish, common_chat_msg answer = {}) {
@@ -7405,7 +7407,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                     input.erase("tool_choice");
                 }
                 input["max_tokens"] = turn->pass_tokens;
-                input["stream"] = false; // only the outer response is user-visible
+                input["stream"] = turn->stream; // reasoning is forwarded live; text waits until the pass shows its role
                 input["cache_prompt"] = true;
                 input["reasoning_format"] = "auto";
                 std::vector<raw_buffer> files;
@@ -7451,6 +7453,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                 }
                 turn->reader = std::move(rd);
                 ++turn->pass;
+                turn->reasoning_sent = 0;
                 if (turn->stream) {
                     out = ": glimmer persistent pass " + std::to_string(turn->pass) + "\n\n";
                 }
@@ -7479,13 +7482,36 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
             }
             auto * final = dynamic_cast<server_task_result_cmpl_final *>(result.get());
             if (!final) {
+                if (auto * partial = dynamic_cast<server_task_result_cmpl_partial *>(result.get())) {
+                    std::string delta;
+                    for (const auto & diff : partial->oaicompat_msg_diffs) {
+                        delta += diff.reasoning_content_delta;
+                    }
+                    if (turn->stream && !delta.empty()) {
+                        turn->reasoning_sent += delta.size();
+                        out = format_oai_sse(turn->chunk({{"reasoning_content", delta}}));
+                    }
+                }
                 return true;
             }
             turn->errors = 0;
             common_chat_msg msg = final->oaicompat_msg;
             msg.role = "assistant";
-            msg.reasoning_content.clear();
             const std::string text = msg.content;
+            // the model needs its earlier reasoning in the next pass and in the client's next request
+            const auto push_assistant = [&](const json & calls) {
+                json entry{{"role", "assistant"}, {"content", text}};
+                if (!msg.reasoning_content.empty()) {
+                    entry["reasoning_content"] = msg.reasoning_content;
+                }
+                if (!calls.empty()) {
+                    entry["tool_calls"] = calls;
+                }
+                turn->messages.push_back(std::move(entry));
+            };
+            if (turn->stream && msg.reasoning_content.size() > turn->reasoning_sent) {
+                out = format_oai_sse(turn->chunk({{"reasoning_content", msg.reasoning_content.substr(turn->reasoning_sent)}}));
+            }
             if (text.size() > GLIMMER_PERSISTENT_MAX_BYTES) {
                 return terminate("answer_size_limit", "length");
             }
@@ -7527,7 +7553,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                     idle = idle && (call.name == "glimmer_time" || call.name == "glimmer_done");
                 }
                 mark_idle(idle);
-                turn->messages.push_back({{"role", "assistant"}, {"content", text}, {"tool_calls", calls}});
+                push_assistant(calls);
                 for (const auto & call : server_calls) {
                     json args = json::object();
                     try {
@@ -7555,6 +7581,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
                         if (answer.content.empty()) {
                             answer.content = text;
                         }
+                        answer.reasoning_content = msg.reasoning_content;
                         return terminate("done", "stop", std::move(answer));
                     }
                     auto clock = glimmer_clock_json(turn->session);
@@ -7572,6 +7599,9 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
             }
             if (text.empty()) {
                 if (limited) {
+                    if (!msg.reasoning_content.empty()) {
+                        push_assistant(json::array()); // continue from the reasoning that hit the pass limit
+                    }
                     turn->messages.push_back({{"role", "user"}, {"content", "[Glimmer Persistent mode] Continue."}});
                     return true;
                 }
@@ -7580,7 +7610,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
             if (const int64_t budget_left = glimmer_budget_remaining(turn->session); budget_left > 60) {
                 // a plain answer does not end the task while work budget remains
                 mark_idle(true);
-                turn->messages.push_back({{"role", "assistant"}, {"content", text}});
+                push_assistant(json::array());
                 turn->messages.push_back({{"role", "user"}, {"content",
                     "[Glimmer Persistent mode] " + std::to_string(budget_left / 60) + " minutes of the user's work budget remain. "
                     "Do not stop. Use your tools to improve, test and check the result, then call glimmer_done after " +
@@ -7595,7 +7625,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
             if (!turn->checked) {
                 // a plain answer gets one check pass; a second plain answer ends the task
                 turn->checked = true;
-                turn->messages.push_back({{"role", "assistant"}, {"content", text}});
+                push_assistant(json::array());
                 turn->messages.push_back({{"role", "user"}, {"content",
                     "[Glimmer Persistent mode] Check the answer above against the original request and the available evidence. "
                     "If work remains, or the user asked you to keep working until a time or a condition that is not reached yet, keep working: "
