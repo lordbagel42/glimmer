@@ -7908,6 +7908,16 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
             .expect_reasoning("I could use " + call_markup + " here")
             .expect_content("Hello!")
             .run();
+
+        // A named tool choice allows only that tool
+        common_chat_templates_inputs inputs;
+        inputs.messages              = { message_user };
+        inputs.tools                 = { special_function_tool, special_function_tool_with_optional_param };
+        inputs.tool_choice           = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        inputs.tool_choice.allowed   = { "special_function_with_opt" };
+        const auto named = common_chat_templates_apply(read_templates("models/templates/muse-glimmer.jinja").get(), inputs);
+        assert_equals(true, named.grammar.find("tool-1 ::=") != std::string::npos);
+        assert_equals(true, named.grammar.find("tool-0 ::=") == std::string::npos);
     }
 
     // Olala format tests
