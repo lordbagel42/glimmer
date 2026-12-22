@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "../llama-kv-cache-iswa.h"
+
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW,    hparams.n_swa);
@@ -12,6 +14,27 @@ void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
     load_swa_pattern(ml, 4);
     hparams.rope_pattern = hparams.is_swa_impl;
+
+    // optional QSA heads on the global layers (KVQSA)
+    if (ml.get_key_or_arr(LLM_KV_ATTENTION_COMPRESS_RATIOS, hparams.dsv4_compress_ratios, hparams.n_layer_all, false)) {
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, hparams.indexer_n_head);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size);
+        ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k);
+
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            const uint32_t r = hparams.dsv4_compress_ratios[il];
+            if (r == 0) {
+                continue;
+            }
+            if (r < 2 || hparams.is_swa(il) || (hparams.indexer_kpool != 0 && r != hparams.indexer_kpool)) {
+                throw std::runtime_error(format("QSA needs one compress ratio above 1 on global layers, layer %u has %u", il, r));
+            }
+            hparams.indexer_kpool = r;
+        }
+        if (hparams.indexer_kpool > 0 && (hparams.indexer_n_head == 0 || hparams.indexer_head_size == 0)) {
+            throw std::runtime_error("QSA needs the head count and the key length of the indexer");
+        }
+    }
 
     switch (hparams.n_layer()) {
         case 52: type = LLM_TYPE_30B; break;
@@ -48,6 +71,14 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
         layer.attn_q_norm = create_tensor(tn(LLM_TENSOR_ATTN_Q_NORM, "weight", i), {n_embd_head_k}, 0);
         layer.attn_k_norm = create_tensor(tn(LLM_TENSOR_ATTN_K_NORM, "weight", i), {n_embd_head_k}, TENSOR_NOT_REQUIRED);
 
+        if (hparams.dsv4_compress_ratios[i] > 0) {
+            const int64_t n_embd_idx = hparams.indexer_head_size;
+            layer.index_q_proj = create_tensor(tn(LLM_TENSOR_INDEXER_Q_PROJ, "weight", i), {n_embd, n_embd_idx*hparams.indexer_n_head}, 0);
+            layer.index_k_proj = create_tensor(tn(LLM_TENSOR_INDEXER_K_PROJ, "weight", i), {n_embd, n_embd_idx}, 0);
+            layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", i), {n_embd_idx}, 0);
+            layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", i), {n_embd_idx}, 0);
+        }
+
         // Pre/post-FFN norms (FFN_PRE_NORM is aliased to LLM_TENSOR_FFN_NORM).
         layer.ffn_norm      = create_tensor(tn(LLM_TENSOR_FFN_NORM,      "weight", i), {n_embd}, 0);
         layer.ffn_post_norm = create_tensor(tn(LLM_TENSOR_FFN_POST_NORM, "weight", i), {n_embd}, 0);
@@ -63,6 +94,154 @@ void llama_model_muse_glimmer::load_arch_tensors(llama_model_loader &) {
             layer.ffn_up = create_tensor(tn(LLM_TENSOR_FFN_UP, "weight", i), {n_embd, 2 * n_ff_i}, 0);
         }
     }
+}
+
+// the QSA selection, shared by the global layers, see llama_kv_qsa
+class llama_model_muse_glimmer::llm_graph_input_qsa : public llm_graph_input_i {
+public:
+    llm_graph_input_qsa(const llama_kv_cache_iswa_context * mctx, bool causal) : mctx(mctx), causal(causal) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        mctx->set_input_qsa(*ubatch, causal, pool_rep, pool_idxs, pool_mask, new_idxs, new_rep, near_rows, near_mask);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        mctx = static_cast<const llama_kv_cache_iswa_context *>(params.mctx);
+
+        const auto * plan = mctx->get_qsa_plan();
+
+        return plan &&
+            n_tokens         == params.ubatch.n_tokens &&
+            n_kv             == mctx->get_base()->get_n_kv() &&
+            n_group          == plan->n_group &&
+            pool_rep->ne[0]  == plan->n_pool &&
+            new_rep->ne[0]   == plan->n_new &&
+            near_rows->ne[0] == plan->n_near &&
+            causal           == params.cparams.causal_attn;
+    }
+
+    ggml_tensor * pool_rep  = nullptr; // I32 [n_pool]            row of the pooled key
+    ggml_tensor * pool_idxs = nullptr; // I32 [kpool, n_pool]     cells of the pool
+    ggml_tensor * pool_mask = nullptr; // F16 [n_pool, n_tokens]
+    ggml_tensor * new_idxs  = nullptr; // I32 [kpool*n_new]       cells of the pools to compute
+    ggml_tensor * new_rep   = nullptr; // I64 [n_new]
+    ggml_tensor * near_rows = nullptr; // I32 [n_near, n_lists]
+    ggml_tensor * near_mask = nullptr; // F16 [n_near, n_lists*n_group]
+
+    const llama_kv_cache_iswa_context * mctx;
+    const bool causal;
+
+    uint32_t n_tokens = 0;
+    uint32_t n_group  = 0;
+    uint32_t n_kv     = 0;
+};
+
+llama_model_muse_glimmer::llm_graph_input_qsa * llama_model_muse_glimmer::graph::build_inp_qsa() {
+    const auto * mctx_cur = static_cast<const llama_kv_cache_iswa_context *>(mctx);
+    if (!mctx_cur->get_qsa() || !cparams.flash_attn || !cparams.fused_kv_rows) {
+        return nullptr;
+    }
+
+    const auto plan_max = mctx_cur->get_qsa_max(ubatch);
+    const auto & plan   = mctx_cur->get_qsa_plan() ? *mctx_cur->get_qsa_plan() : plan_max;
+
+    const int64_t kpool   = hparams.indexer_kpool;
+    const int64_t n_lists = (n_tokens + plan.n_group - 1)/plan.n_group;
+
+    auto inp = std::make_unique<llm_graph_input_qsa>(mctx_cur, cparams.causal_attn);
+
+    inp->pool_rep  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, plan.n_pool);
+    inp->pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, plan.n_pool);
+    inp->pool_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, plan.n_pool, n_tokens);
+    inp->new_idxs  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, kpool*plan.n_new);
+    inp->new_rep   = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, plan.n_new);
+    inp->near_rows = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, plan.n_near, n_lists);
+    inp->near_mask = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, plan.n_near, n_lists*plan.n_group);
+    for (ggml_tensor * t : { inp->pool_rep, inp->pool_idxs, inp->pool_mask, inp->new_idxs, inp->new_rep, inp->near_rows, inp->near_mask }) {
+        ggml_set_input(t);
+    }
+
+    inp->n_tokens = n_tokens;
+    inp->n_group  = plan.n_group;
+    inp->n_kv     = mctx_cur->get_base()->get_n_kv();
+
+    return (llm_graph_input_qsa *) res->add_input(std::move(inp));
+}
+
+ggml_tensor * llama_model_muse_glimmer::graph::build_attn_qsa(
+        llm_graph_input_attn_kv_iswa * inp_attn,
+        llm_graph_input_qsa *          inp,
+        ggml_tensor *                  cur,
+        ggml_tensor *                  q_cur,
+        ggml_tensor *                  k_cur,
+        ggml_tensor *                  v_cur,
+        float                          kq_scale,
+        int                            il) {
+    const auto & layer = model.layers[il];
+    const auto * qsa   = inp->mctx->get_qsa();
+
+    const int64_t n_embd_idx = hparams.indexer_head_size;
+    const int64_t n_head_idx = hparams.indexer_n_head;
+    const int64_t kpool      = hparams.indexer_kpool;
+    const int64_t n_pool     = inp->pool_rep->ne[0];
+    const int64_t n_new      = inp->new_rep->ne[0];
+    const int64_t n_group    = inp->n_group;
+    const int64_t n_lists    = inp->near_rows->ne[1];
+
+    // store the raw keys of the ubatch. no pool of this ubatch reads them
+    ggml_tensor * raw   = qsa->get_raw(ctx0, il);
+    ggml_tensor * k_raw = build_lora_mm(layer.index_k_proj, cur);
+    cb(k_raw, "indexer_k_raw", il);
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, raw, k_raw, inp_attn->get_k_idxs()));
+
+    // a pooled key is the normed mean of the raw keys
+    ggml_tensor * rows = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, raw, inp->new_idxs), n_embd_idx, kpool, n_new);
+    ggml_tensor * k_new = nullptr;
+    for (int64_t i = 0; i < kpool; ++i) {
+        ggml_tensor * member = ggml_view_2d(ctx0, rows, n_embd_idx, n_new, rows->nb[2], i*rows->nb[1]);
+        k_new = k_new ? ggml_add(ctx0, k_new, member) : ggml_cont(ctx0, member);
+    }
+    k_new = ggml_scale(ctx0, k_new, 1.0f/kpool);
+    k_new = build_norm(k_new, layer.index_k_norm, nullptr, LLM_NORM_RMS, il);
+    cb(k_new, "indexer_k_new", il);
+
+    ggml_tensor * pooled = qsa->get_pooled(ctx0, il);
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, pooled, k_new, inp->new_rep));
+
+    ggml_tensor * k = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, pooled, inp->pool_rep), n_embd_idx, 1, n_pool);
+    cb(k, "indexer_k", il);
+
+    ggml_tensor * q = build_lora_mm(layer.index_q_proj, cur);
+    q = ggml_reshape_3d(ctx0, q, n_embd_idx, n_head_idx, n_tokens);
+    q = build_norm(q, layer.index_q_norm, nullptr, LLM_NORM_RMS, il);
+    cb(q, "indexer_q", il);
+
+    // the score is the sum of the rectified head scores, its scale does not change the order
+    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_head_idx, n_tokens), 1.0f/sqrtf(float(n_embd_idx)));
+    ggml_tensor * score   = ggml_lightning_indexer(ctx0, q, k, weights, inp->pool_mask); // [n_pool, n_tokens]
+    cb(score, "indexer_score", il);
+
+    const int64_t n_top = std::min<int64_t>(n_pool, qsa->get_top_k()/kpool);
+    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top);
+    cb(top_k, "indexer_top_k", il);
+
+    // the cells of the best pools, then the near cells
+    const int64_t n_far = GGML_PAD(std::min(n_pool, n_group*n_top)*kpool, 256);
+    ggml_tensor * far_rows = qsa_top_k_rows(ctx0, top_k, score, inp->pool_idxs, nullptr, inp->n_kv, n_far, n_group, GGML_TYPE_I32);
+    ggml_tensor * far_mask = qsa_top_k_rows(ctx0, top_k, score, inp->pool_idxs, nullptr, inp->n_kv, n_far, n_group, GGML_TYPE_F16);
+    cb(far_rows, "indexer_far_rows", il);
+    cb(far_mask, "indexer_far_mask", il);
+    res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, far_rows, il});
+    res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, far_mask, il});
+
+    ggml_tensor * kv_rows = ggml_concat(ctx0, far_rows, inp->near_rows, 0);
+    ggml_tensor * kq_mask = ggml_concat(ctx0, far_mask, inp->near_mask, 0);
+    kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], n_group, 1, n_lists);
+
+    // the padding queries see no cells and are dropped
+    q_cur = ggml_pad(ctx0, q_cur, 0, 0, n_group*n_lists - n_tokens, 0);
+    cur = build_attn_rows(inp_attn, q_cur, k_cur, v_cur, kq_mask, kv_rows, kq_scale, il);
+    return ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
 }
 
 llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
@@ -82,6 +261,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
     ggml_tensor * inp_pos = build_inp_pos();
     auto * inp_attn = build_attn_inp_kv_iswa();
+    auto * inp_qsa  = build_inp_qsa();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
@@ -145,9 +325,13 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             cb(Kcur, "Kcur_rope", il);
 
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
-            cur = build_attn(inp_attn,
-                    NULL, NULL,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            if (inp_qsa && hparams.dsv4_compress_ratios[il] > 0) {
+                cur = build_attn_qsa(inp_attn, inp_qsa, attn_inp, Qcur, Kcur, Vcur, kq_scale, il);
+            } else {
+                cur = build_attn(inp_attn,
+                        NULL, NULL,
+                        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            }
             cb(cur, "attn_out", il);
 
             if (il == n_layer - 1 && inp_out_ids) {

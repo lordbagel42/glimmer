@@ -1,6 +1,7 @@
 #include "llama-kv-cache-iswa.h"
 
 #include "llama-impl.h"
+#include "llama-io.h"
 #include "llama-batch.h"
 #include "llama-model.h"
 
@@ -115,11 +116,24 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             model, no_alloc, hparams, type_k_swa, type_v_swa,
             v_trans, offload, unified, size_swa, n_seq_max,
             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
+
+    if (llama_kv_qsa::is_enabled(hparams) && !mem_other) {
+        if (kv_base->get_n_stream() != 1 || v_trans) {
+            LLAMA_LOG_WARN("%s: QSA needs a unified KV cache and flash attention, using full attention\n", __func__);
+            return;
+        }
+
+        qsa = std::make_unique<llama_kv_qsa>(model, no_alloc, offload, size_base, n_seq_max,
+                [&](int32_t il) { return filter_base(il) && hparams.dsv4_compress_ratios[il] > 0; });
+    }
 }
 
 void llama_kv_cache_iswa::clear(bool data) {
     kv_base->clear(data);
     kv_swa ->clear(data);
+    if (qsa) {
+        qsa->clear(data);
+    }
 }
 
 bool llama_kv_cache_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -164,6 +178,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_iswa::memory_breakdo
     std::map<ggml_backend_buffer_type_t, size_t> mb = kv_base->memory_breakdown();
     for (const auto & buft_size : kv_swa->memory_breakdown()) {
         mb[buft_size.first] += buft_size.second;
+    }
+    if (qsa) {
+        for (const auto & buft_size : qsa->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
     }
     return mb;
 }
@@ -269,11 +288,39 @@ bool llama_kv_cache_iswa::get_can_shift() const {
 void llama_kv_cache_iswa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_base->state_write(io, seq_id, flags);
     kv_swa ->state_write(io, seq_id, flags);
+
+    // the index follows the cells of the base cache, which a partial state does not have
+    if (qsa && !(flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        std::vector<uint32_t> idxs;
+        if (!io.layout_only()) {
+            const auto & cells = kv_base->get_cells(0);
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id))) {
+                    idxs.push_back(i);
+                }
+            }
+        }
+        qsa->state_write(io, idxs);
+    }
 }
 
 void llama_kv_cache_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    kv_base->state_read(io, seq_id, flags);
-    kv_swa ->state_read(io, seq_id, flags);
+    if (!qsa || (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+        kv_base->state_read(io, seq_id, flags);
+        kv_swa ->state_read(io, seq_id, flags);
+        return;
+    }
+
+    try {
+        llama_kv_cache::slot_info_vec_t sinfos;
+        kv_base->state_read_sinfo(io, seq_id, flags, &sinfos, nullptr);
+        kv_swa ->state_read(io, seq_id, flags);
+        qsa->state_read(io, sinfos[0].empty() ? std::vector<uint32_t>() : sinfos[0].idxs[0]);
+    } catch (...) {
+        kv_base->state_clear(seq_id);
+        kv_swa ->state_clear(seq_id);
+        throw;
+    }
 }
 
 llama_kv_cache * llama_kv_cache_iswa::get_base() const {
@@ -284,6 +331,10 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
     return kv_swa.get();
 }
 
+llama_kv_qsa * llama_kv_cache_iswa::get_qsa() const {
+    return qsa.get();
+}
+
 //
 // llama_kv_cache_iswa_context
 //
@@ -292,6 +343,8 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(llama_memory_status sta
 
 llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
         llama_kv_cache_iswa * kv) :
+    kv_base(kv->get_base()),
+    qsa(kv->get_qsa()),
     ctx_base(kv->get_base()->init_full()),
     ctx_swa (kv->get_swa ()->init_full()),
     status(llama_memory_status_combine(ctx_base->get_status(), ctx_swa->get_status())) {
@@ -311,7 +364,10 @@ llama_kv_cache_iswa_context::llama_kv_cache_iswa_context(
         slot_info_vec_t sinfos_base,
         slot_info_vec_t sinfos_swa,
         std::vector<llama_ubatch> ubatches) :
+    kv_base(kv->get_base()),
+    qsa(kv->get_qsa()),
     ubatches(std::move(ubatches)),
+    sinfos_qsa(qsa ? sinfos_base : slot_info_vec_t()),
     // note: here we copy the ubatches. not sure if this is ideal
     ctx_base(new llama_kv_cache_context(kv->get_base(), std::move(sinfos_base), this->ubatches)),
     ctx_swa (new llama_kv_cache_context(kv->get_swa (), std::move(sinfos_swa),  this->ubatches)),
@@ -322,6 +378,11 @@ llama_kv_cache_iswa_context:: ~llama_kv_cache_iswa_context() = default;
 
 bool llama_kv_cache_iswa_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+
+    if (qsa_plan) {
+        qsa->commit(*qsa_plan);
+        qsa_plan.reset();
+    }
 
     ctx_base->next();
     ctx_swa ->next();
@@ -340,6 +401,10 @@ bool llama_kv_cache_iswa_context::apply() {
 
     res = res & ctx_base->apply();
     res = res & ctx_swa ->apply();
+
+    if (res && !sinfos_qsa.empty()) {
+        qsa_plan = std::make_unique<llama_kv_qsa::plan>(qsa->plan_ubatch(*kv_base, sinfos_qsa[i_next], ubatches[i_next]));
+    }
 
     return res;
 }
@@ -364,4 +429,13 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
+}
+
+void llama_kv_cache_iswa_context::set_input_qsa(const llama_ubatch & ubatch, bool causal,
+        ggml_tensor * pool_rep, ggml_tensor * pool_idxs, ggml_tensor * pool_mask,
+        ggml_tensor * new_idxs, ggml_tensor * new_rep,
+        ggml_tensor * near_rows, ggml_tensor * near_mask) const {
+    GGML_ASSERT(qsa_plan);
+
+    qsa->set_input(*qsa_plan, *kv_base, ubatch, causal, pool_rep, pool_idxs, pool_mask, new_idxs, new_rep, near_rows, near_mask);
 }

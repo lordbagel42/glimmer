@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-kv-cache.h"
+#include "llama-kv-qsa.h"
 
 #include <vector>
 
@@ -94,11 +95,15 @@ public:
     llama_kv_cache * get_base() const;
     llama_kv_cache * get_swa () const;
 
+    // the sparse attention index over the cells of the base cache, null if the model has none
+    llama_kv_qsa * get_qsa() const;
+
 private:
     const bool unified;
 
     std::unique_ptr<llama_kv_cache> kv_base;
     std::unique_ptr<llama_kv_cache> kv_swa;
+    std::unique_ptr<llama_kv_qsa>   qsa;
 };
 
 class llama_kv_cache_iswa_context : public llama_memory_context_i {
@@ -144,13 +149,30 @@ public:
     const llama_kv_cache_context * get_base() const;
     const llama_kv_cache_context * get_swa()  const;
 
+    // see llama_kv_cache_iswa::get_qsa
+    const llama_kv_qsa * get_qsa() const { return qsa; }
+
+    // the QSA selection of the current ubatch, or the largest sizes in a full-cache context
+    llama_kv_qsa::plan get_qsa_max(const llama_ubatch & ubatch) const { return qsa->plan_max(ubatch); }
+    const llama_kv_qsa::plan * get_qsa_plan() const { return qsa_plan.get(); }
+
+    void set_input_qsa(const llama_ubatch & ubatch, bool causal,
+            ggml_tensor * pool_rep, ggml_tensor * pool_idxs, ggml_tensor * pool_mask,
+            ggml_tensor * new_idxs, ggml_tensor * new_rep,
+            ggml_tensor * near_rows, ggml_tensor * near_mask) const;
+
 private:
-    //llama_kv_cache_iswa * kv;
+    llama_kv_cache * kv_base = nullptr;
+    llama_kv_qsa   * qsa     = nullptr;
+
+    std::unique_ptr<llama_kv_qsa::plan> qsa_plan;
 
     // the index of the next ubatch to process
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;
+
+    slot_info_vec_t sinfos_qsa;
 
     const llama_memory_context_ptr ctx_base;
     const llama_memory_context_ptr ctx_swa;
