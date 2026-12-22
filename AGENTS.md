@@ -12,16 +12,16 @@ If another thread blocks you, solve it with that thread through `send_thread_mes
 
 ## Work locks
 
-Many threads work on Glimmer at the same time. `tools/lock.py` shows who works on what. The locks are in [`locks.json` on the `locks` branch](https://github.com/lordbagel42/glimmer/blob/locks/locks.json), so orbs and LEGION see the same file. Each lock has a link to the Amp thread and one sentence about the work. Change the file only with the tool.
+Many threads work on Glimmer at the same time. `tools/glimmer lock` shows who works on what. The locks are in [`locks.json` on the `locks` branch](https://github.com/lordbagel42/glimmer/blob/locks/locks.json), so orbs and LEGION see the same file. Each lock has a link to the Amp thread and one sentence about the work. Change the file only with the tool.
 
 ```sh
-tools/lock.py status
-tools/lock.py take legion "Benchmark the new IQ2_XS kernel" --minutes 30 --wait 20
-tools/lock.py free legion
+tools/glimmer lock status
+tools/glimmer lock take legion "Benchmark the new IQ2_XS kernel" --minutes 30 --wait 20
+tools/glimmer lock free legion
 ```
 
 1. Run `status` before you start.
-2. Take `legion` before you use the LEGION GPU, run a benchmark or a large build there, change `/home/raygen/Projects/local-glimmer`, or restart the live service. `tools/deploy.sh` stops if you do not hold this lock.
+2. Take `legion` before you use the LEGION GPU, run a benchmark or a large build there, change `/home/raygen/Projects/local-glimmer`, or restart the live service. `tools/glimmer deploy` stops if you do not hold this lock.
 3. Run each GPU command on LEGION, and each script that stops the live service, under `flock -o /tmp/glimmer-gpu.lock COMMAND`. Do this also when you hold `legion`: older scripts use only this file, and Linux frees it if the command stops. If the file does not exist, run `touch` and `chmod 666` on it.
 4. Take a lock for the source area that you change, such as `cuda`, `server`, `speculative` or `chat`. Use the area name that `status` shows if one fits.
 5. If another thread holds the lock, do other work or use `--wait`. Send a message to that thread if your work is short, urgent, or overlaps with its work. Agree on the order, or combine the 2 changes into 1 test and 1 deployment.
@@ -30,18 +30,31 @@ tools/lock.py free legion
 
 You can take an expired lock. First make sure that the work of the previous thread stopped. A push to `main` needs no lock: if Git rejects it, fetch, rebase your commits, run the tests again, and push.
 
-Outside Amp, pass a name: `tools/lock.py --agent NAME take ...`.
+Outside Amp, pass a name: `tools/glimmer lock --agent NAME take ...`.
 
 ## Orb setup
 
 - Amp runs `.agents/setup` for a fresh orb.
 - `.agents/setup` builds the CPU-only server and runs the grammar and chat tests.
-- `tools/check-cpu.sh` repeats the build and tests after a code change.
+- `tools/glimmer check` repeats the build and tests after a code change.
 - The CPU checks do not test CUDA kernels, GPU memory, model output quality or throughput.
 - Use `CMAKE_BUILD_PARALLEL_LEVEL=2` when an orb has limited memory.
 - Keep generated files under `build/` or `.amp/in/`; `.gitignore` excludes them.
 
 The patched runtime is under `llama.cpp/`. Read and follow `llama.cpp/AGENTS.md` for changes inside that directory. Keep the runtime and the Glimmer launchers in separate commits when they are independent.
+
+## Tooling in Blood
+
+The launcher and the tools are 1 program, `glimmer`, written in [Blood](https://blood-lang.org). The source is in `tools/src/`. `tools/glimmer` builds `build/glimmer` when the source changed, and runs it. It also installs the pinned Blood compiler in `~/.local/share`, and needs Clang 16 or newer.
+
+After a change, run these commands in `tools/`:
+
+```sh
+export PATH="$HOME/.local/share/blood-0.0.19:$PATH"
+blood check && blood lint && blood test
+```
+
+Blood is pre-alpha, and each release can break the source. To change the version, edit `version` and `sha256` in `tools/glimmer`, run `blood pkg update`, and run the tests again. Read `share/skill/SKILL.md` in the compiler directory before you write Blood.
 
 ## GitHub branches
 
@@ -49,9 +62,9 @@ Use `main` for the source that the runner may install. Use a feature branch for 
 
 ## Runner synchronization
 
-LEGION checks `lordbagel42/glimmer` every minute with `glimmer-sync.timer`. The timer runs the installed `/usr/local/libexec/glimmer-sync`, which is a copy of `tools/sync-runner.sh`.
+LEGION checks `lordbagel42/glimmer` every minute with `glimmer-sync.timer`. The timer runs `/usr/local/libexec/glimmer sync`, which is an installed copy of `build/glimmer`.
 
-The sync script:
+The sync:
 
 1. Fetches all remote branches with `git fetch --prune`.
 2. Updates only the clean checkout at `/home/raygen/Projects/glimmer`.

@@ -1,0 +1,291 @@
+/// Starts and stops llama-server with the Glimmer models and settings.
+namespace glimmer
+
+const SERVER: str = "llama.cpp/build/bin/llama-server"
+const UNIT: str = "local-glimmer.service"
+
+/// Everything that the settings decide about one llama-server process.
+pub struct Launch {
+    /// Environment variables that the server gets on top of the caller's own, as `NAME=value`.
+    env: Vec<str>
+    args: Vec<str>
+    /// Files that must exist before the server starts.
+    files: Vec<str>
+    port: str
+    summary: str
+}
+
+/// The environment variable `name`, or `default` when it is unset or empty.
+priv fn setting(name: str, default: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? default.clone()
+}
+
+/// The variables that select how prose drafts are accepted.
+priv fn prose_env(mode: str) -> Vec<str> needs { std.sys.Env } fails { Stop } {
+    let defaults: Vec<(str, str)> = match mode {
+        "smart" => [
+            ("DFLASH2_TREE_TEMP", "1.00"),
+            ("DFLASH2_TREE_TYP_ALPHA", "0.50"),
+            ("DFLASH2_FSD_BETA", "5.0"),
+            ("DFLASH2_FSD_MIN_P", "0.15"),
+            ("DFLASH2_FSD_TOP_P", "0.82"),
+            ("DFLASH2_FSD_MAX_PMAX", "0.55"),
+        ],
+        "fast" => [
+            ("DFLASH2_TREE_TEMP", "1.20"),
+            ("DFLASH2_TREE_TYP_ALPHA", "0.55"),
+            ("DFLASH2_TYPICAL_MIN_P", "0.02"),
+            ("DFLASH2_TYPICAL_MAX_SURP", "4.5"),
+            ("DFLASH2_TYPICAL_SURP_PEN", "0.18"),
+        ],
+        "lossless" => [],
+        _ => fail Stop { message: "PROSE_MODE must be smart, fast, or lossless" },
+    }
+    ["${d.0}=${setting(d.0, d.1)}" for d in defaults]
+}
+
+/// Reads the settings from the environment. File names are relative to the checkout `dir`.
+pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails { Stop } {
+    let port = setting("PORT", "8001")
+    // The slots share one pool of CTX tokens (--kv-unified). The DFlash2 tree has 16 nodes when 1 slot
+    // is active, and the server divides the nodes when more slots are active.
+    let ctx = setting("CTX", "262144")
+    let kv_global = setting("KV_GLOBAL", "q4_1")
+    let kv_swa_k = setting("KV_SWA_K", "q8_0")
+    let kv_swa_v = setting("KV_SWA_V", "q8_0")
+    let tree_nodes = setting("DFLASH2_TREE_MAX_NODES", "16")
+    let prose = setting("PROSE_MODE", "smart")
+    let vision = setting("VISION", "cpu")
+    let model = setting("MODEL", "models/Muse-Glimmer-1.5-30B-Uncensored-IQ2_S-fd15-imat-fused.gguf")
+    let files: Vec<str> = [SERVER, model.clone()]
+
+    let vision_args: Vec<str> = []
+    let projector = match vision {
+        "cpu" => "models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        "gpu" => "models/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+        "off" => "",
+        _ => fail Stop { message: "VISION must be cpu, gpu, or off" },
+    }
+    if !projector.is_empty() {
+        vision_args.append_move(["--mmproj", projector.clone()])
+        if vision == "cpu" { vision_args.push("--no-mmproj-offload") }
+        vision_args.append_move(["--image-max-tokens", setting("IMAGE_MAX_TOKENS", "1024")])
+        files.push(projector.clone())
+    }
+
+    // The GPU has no room for the drafter next to the GPU projector.
+    let draft_args: Vec<str> = []
+    if vision != "gpu" {
+        let draft = setting("DRAFT", "models/dflash-Muse-Glimmer-1.5-30B-iq2ffn-q3k-q4sel-fr80k.gguf")
+        files.push(draft.clone())
+        draft_args.append_move([
+            "--spec-draft-model", draft,
+            "--spec-type", "draft-dflash2",
+            "--spec-draft-n-max", setting("DRAFT_N_MAX", "15"),
+            "--spec-draft-ngl", "99",
+            "--spec-draft-sampling", setting("DRAFT_SAMPLING", "probabilistic"),
+        ])
+        // The drafter learns from every verified token: it takes the head rows of the tokens in use from
+        // DRAFT_VOCAB_ROWS, and corrects its candidate probabilities. It keeps the result in DRAFT_LEARN.
+        // An empty DRAFT_LEARN turns this off.
+        let learn = std.sys.Env.var("DRAFT_LEARN") ?? ".draft-learn"
+        if !learn.is_empty() {
+            draft_args.append_move(["--spec-draft-learn", learn])
+            let rows = setting("DRAFT_VOCAB_ROWS", "models/dflash-Muse-Glimmer-1.5-30B-iq2ffn-q3k-q4sel-fr120k.gguf")
+            if exists(std.path.join(dir, rows)) { draft_args.append_move(["--spec-draft-vocab-rows", rows]) }
+        }
+    }
+
+    let env: Vec<str> = [
+        "GGML_CUDA_GRAPH_OPT=1",
+        "DFLASH2_TREE_MAX_NODES=$tree_nodes",
+        "DFLASH2_TREE_NODES_4=${setting("DFLASH2_TREE_NODES_4", "4")}",
+    ]
+    env.append_move(prose_env(prose)?)
+
+    let args: Vec<str> = ["--fit", "off", "--model", model, "-ot", "token_embd.weight=CPU"]
+    args.append_move(move vision_args)
+    args.append_move(move draft_args)
+    args.append_move([
+        "--backend-sampling",
+        "--n-gpu-layers", "99",
+        "--threads", setting("THREADS", "8"),
+        "--threads-batch", setting("THREADS_BATCH", "24"),
+        "--poll", "0",
+        "--cpu-mask", setting("CPU_MASK", "0x5555"),
+        "--ctx-size", ctx.clone(),
+        "--batch-size", setting("BATCH", "512"),
+        "--ubatch-size", setting("UBATCH", "256"),
+        "--parallel", setting("PARALLEL", "4"),
+        "--kv-unified",
+        "--flash-attn", "on",
+        "--cache-type-k", kv_global.clone(),
+        "--cache-type-v", kv_global.clone(),
+        "--cache-type-k-swa", kv_swa_k.clone(),
+        "--cache-type-v-swa", kv_swa_v.clone(),
+        "--cache-ram", setting("CACHE_RAM", "8192"),
+        "--cache-disk", setting("CACHE_DISK", "/home/raygen/Projects/local-glimmer/.kv-cache"),
+        "--cache-disk-max-size", setting("CACHE_DISK_MAX_SIZE", "4096"),
+        "--reasoning-effort", setting("REASONING_EFFORT", "medium"),
+        "--reasoning-preserve",
+        "--jinja",
+        "--temp", "1.0",
+        "--top-p", "0.95",
+        "--top-k", "64",
+        "--repeat-last-n", setting("REPEAT_LAST_N", "256"),
+        "--frequency-penalty", setting("FREQUENCY_PENALTY", "0.15"),
+        "--host", "127.0.0.1",
+        "--port", port.clone(),
+        "--metrics",
+        "--alias", "muse-glimmer-1.5-30b-uncensored",
+    ])
+    let summary = "port $port (ctx=$ctx, kv=$kv_global/$kv_swa_k, vision=$vision, tree=$tree_nodes, mode=$prose)"
+    Launch { env, args, files, port, summary }
+}
+
+/// Whether process `pid` exists.
+priv fn alive(pid: u64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// The process ID in `path`, or `.None` when the file is missing or damaged.
+priv fn read_pid(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        .Some(std.num.parse_u64(std.sys.Fs.read_text(path)?.trim())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn unit_active() -> bool needs { std.sys.Process } {
+    succeeds(["systemctl", "--user", "is-active", "--quiet", UNIT])
+}
+
+pub fn healthy(port: str) -> bool needs { std.sys.Process } {
+    succeeds(["curl", "-fsS", "http://127.0.0.1:$port/health"])
+}
+
+/// Replaces this process with the server, so that systemd supervises the server itself.
+priv fn become_server(dir: str, launch: Launch) needs { std.sys.Env, std.sys.ProcSys } fails { Stop } {
+    let words: Vec<str> = ["env", "-C", dir.clone()]
+    words.append_cloned(launch.env)
+    words.push(SERVER.clone())
+    words.append_cloned(launch.args)
+    try {
+        std.sys.exec_replace("/usr/bin/env", words, std.sys.Env.snapshot())?
+    } catch {
+        e => fail Stop { message: "/usr/bin/env: ${e.message()}" },
+    }
+}
+
+/// Lets the server run after this program ends.
+priv fn leave_running(move server: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move server) {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child),
+    }
+}
+
+/// Starts the server in its own session and waits until it is healthy.
+priv fn start_background(dir: str, launch: Launch, log: str, pid_file: str)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let words: Vec<str> = ["env"]
+    words.append_cloned(launch.env)
+    words.push(SERVER.clone())
+    words.append_cloned(launch.args)
+    let cmd = command(words)
+    std.sys.in_dir(mut cmd, dir)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .File { path: log.clone() },
+        stderr: .MergeStdout,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let server = try { std.sys.spawn_io(cmd, options)? } catch { e => fail io_stop(e) }
+    let pid = server.pid()
+    try { std.sys.write_text(pid_file, "$pid\n")? } catch {
+        e => {
+            std.sys.IoChild.abort(move server)
+            fail io_stop(e)
+        }
+    }
+    for _ in 0..120 {
+        if healthy(launch.port) {
+            leave_running(move server)
+            return say("Muse Glimmer running: PID $pid, ${launch.summary}")?
+        }
+        let ended = try { server.try_wait()? is .Some(_) } catch { std.sys.IoError { .. } => true }
+        if ended {
+            std.sys.IoChild.abort(move server)
+            try { std.sys.Fs.remove(pid_file)? } catch { e => fail io_stop(e) }
+            let tail = output_of(["tail", "-n", "20", log.clone()])?
+            fail Stop { message: "llama-server exited during startup; see $log\n$tail" }
+        }
+        pause_ms(500)
+    }
+    leave_running(move server)
+    fail Stop { message: "timed out waiting for llama-server; see $log" }
+}
+
+pub fn start_server()
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let dir = root()?
+    let launch = plan_launch(dir)?
+    let foreground = setting("FOREGROUND", "0") == "1"
+    let pid_file = std.path.join(dir, setting("PIDFILE", "server.pid"))
+    if !foreground {
+        if unit_active() {
+            return say("$UNIT is already running (manage with: systemctl --user status|restart|stop local-glimmer)")?
+        }
+        if read_pid(pid_file) is .Some(pid) && alive(pid) {
+            return say("llama-server already running (PID $pid) on port ${launch.port}")?
+        }
+    }
+    if setting("WAIT_GPU", "0") == "1" && succeeds(["nvidia-smi", "--version"]) {
+        for _ in 0..30 {
+            if exists("/dev/nvidia0") && succeeds(["nvidia-smi", "-L"]) { break }
+            pause_ms(1000)
+        }
+    }
+    for file in launch.files {
+        if !exists(std.path.join(dir, file)) { fail Stop { message: "missing $file" } }
+    }
+    if foreground { return become_server(dir, launch)? }
+    start_background(dir, launch, std.path.join(dir, setting("LOG", "server.log")), pid_file)?
+}
+
+pub fn stop_server() needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let pid_file = std.path.join(root()?, setting("PIDFILE", "server.pid"))
+    if unit_active() {
+        let _ = output_of(["systemctl", "--user", "stop", UNIT])?
+        say("stopped $UNIT")?
+    } else if read_pid(pid_file) is .Some(pid) && alive(pid) {
+        // The PID can belong to another program when the server stopped without cleanup.
+        let name = std.sys.Fs.read_text("/proc/$pid/cmdline") ?? "unknown"
+        if name.contains("llama-server") {
+            try { std.sys.Process.kill(pid, 15)? } catch { e => fail Stop { message: "kill $pid: ${e.message()}" } }
+            for _ in 0..50 {
+                if !alive(pid) { break }
+                pause_ms(200)
+            }
+            if alive(pid) { fail Stop { message: "llama-server (PID $pid) did not stop" } }
+            say("stopped llama-server (PID $pid)")?
+        } else {
+            say("stale pidfile; PID $pid is not llama-server")?
+        }
+    } else {
+        say("not running")?
+    }
+    if exists(pid_file) {
+        try { std.sys.Fs.remove(pid_file)? } catch { e => fail io_stop(e) }
+    }
+}

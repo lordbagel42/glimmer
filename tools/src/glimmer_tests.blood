@@ -1,0 +1,136 @@
+namespace glimmer
+
+priv fn has_pair(words: Vec<str>, name: str, value: str) -> bool {
+    for i in 1..words.len() { if words[i - 1] == name && words[i] == value { return true } }
+    false
+}
+
+test "the default launch has the drafter, CPU vision and the smart prose mode" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        let launch = plan_launch("/g")?
+        assert has_pair(launch.args, "--ctx-size", "262144")
+        assert has_pair(launch.args, "--spec-draft-learn", ".draft-learn")
+        assert launch.args.contains("--no-mmproj-offload")
+        assert launch.env.contains("DFLASH2_FSD_TOP_P=0.82")
+        // The vocabulary rows are optional: this file system does not have the file.
+        assert !launch.args.contains("--spec-draft-vocab-rows")
+    }
+}
+
+test "an empty setting means the default, but an empty DRAFT_LEARN turns learning off" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("CTX", "")
+        std.sys.Env.Test.set("DRAFT_LEARN", "")
+        let launch = plan_launch("/g")?
+        assert has_pair(launch.args, "--ctx-size", "262144")
+        assert !launch.args.contains("--spec-draft-learn")
+    }
+}
+
+test "GPU vision starts without the drafter" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("VISION", "gpu")
+        let launch = plan_launch("/g")?
+        assert !launch.args.contains("--spec-draft-model")
+        assert !launch.args.contains("--no-mmproj-offload")
+        assert launch.files.len() == 3
+    }
+}
+
+test "locks.json is sorted, indented and ASCII, as lock.py wrote it" {
+    let locks: Map<str, Lock> = Map.new()
+    locks.insert("server", Lock { doing: "é", expires: "e", owner: "o", since: "s" })
+    locks.insert("cuda", Lock { doing: "a\"b", expires: "e", owner: "o", since: "s" })
+    let lines: Vec<str> = [
+        r#"{"#,
+        r#"  "cuda": {"#,
+        r#"    "doing": "a\"b","#,
+        r#"    "expires": "e","#,
+        r#"    "owner": "o","#,
+        r#"    "since": "s""#,
+        r#"  },"#,
+        r#"  "server": {"#,
+        r#"    "doing": "\u00e9","#,
+        r#"    "expires": "e","#,
+        r#"    "owner": "o","#,
+        r#"    "since": "s""#,
+        r#"  }"#,
+        r#"}"#,
+        r#""#,
+    ]
+    assert lock_text(locks) == std.text.join(lines, "\n")
+}
+
+test "a lock expires at its end time, not one second before" {
+    let end = std.time.parse_rfc3339("2026-12-22T23:14:19Z")?
+    let lock = Lock { doing: "d", expires: "2026-12-22T23:14:19+00:00", owner: "o", since: "s" }
+    assert lock_time(end) == lock.expires
+    assert lock.expired(end)?
+    assert !lock.expired(std.time.Timestamp { ns: end.ns - 1_000_000_000 })?
+}
+
+test "busy slots are counted from the server's answer, which has more fields" {
+    assert count_busy(r#"[{"id":0,"is_processing":true,"params":{"n":[1]}},{"is_processing":false},{"is_processing":true}]"#)? == 2
+}
+
+test "build jobs stay within the cores, the memory and 6" {
+    assert build_jobs(24, "max\n") == 6
+    assert build_jobs(4, "max") == 4
+    assert build_jobs(24, "3221225472\n") == 2
+    assert build_jobs(24, "1000") == 1
+}
+
+/// Appends an F32 tensor entry with `rows` rows of 8 values. Each tensor is a multiple of 32 bytes.
+priv fn put_entry(mut b: std.bytes.Bytes, name: str, rows: u64, mut offset: u64) {
+    b.push_u64_le(name.len())
+    b.push_str(name)
+    b.push_u32_le(2)
+    b.push_u64_le(8)
+    b.push_u64_le(rows)
+    b.push_u32_le(0)
+    b.push_u64_le(offset)
+    offset += rows * 32
+}
+
+/// A model without metadata. All bytes of tensor `i` are `i + 1`.
+priv fn small_model(tensors: Vec<(str, u64)>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(tensors.len())
+    b.push_u64_le(0)
+    let offset: u64 = 0
+    for t in tensors { put_entry(mut b, t.0, t.1, mut offset) }
+    while b.len() % 32 != 0 { b.push_byte(0) }
+    for i in 0..tensors.len() {
+        for _ in 0..tensors[i].1 * 32 { b.push_byte((i + 1).to_u8()) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "pack stacks q, gate, k and gate, up in that order and drops k_norm" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write("/in.gguf", small_model([
+            ("blk.0.attn_k.weight", 1), ("blk.0.attn_q.weight", 2), ("blk.0.attn_gate.weight", 1),
+            ("blk.0.attn_k_norm.weight", 1), ("blk.0.ffn_up.weight", 1), ("blk.0.ffn_gate.weight", 2),
+        ]))?
+        pack("/in.gguf", "/out.gguf", .None, "all")?
+        let bytes = std.sys.Fs.read("/out.gguf")?
+        let m = read_model("/out.gguf", bytes)?
+        assert m.tensors.len() == 2
+        let qkv = m.tensor("blk.0.attn_qkv.weight")?
+        assert qkv.dims[1] == 4
+        assert [bytes[qkv.at + r * 32] for r in 0..4u64] == [2u8, 2, 3, 1]
+        let ffn = m.tensor("blk.0.ffn_up.weight")?
+        assert [bytes[ffn.at + r * 32] for r in 0..3u64] == [6u8, 6, 5]
+    }
+}
+
+test "pack refuses a truncated model and writes nothing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let whole = small_model([("blk.0.ffn_down.weight", 4)])
+        std.sys.Fs.write("/in.gguf", whole.slice(0, whole.len() - 1))?
+        assert (try pack("/in.gguf", "/out.gguf", .None, "all")).is_err()
+        assert !std.sys.Fs.exists("/out.gguf")?
+    }
+}

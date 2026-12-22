@@ -6,7 +6,7 @@ Muse Glimmer 1.5 30B Uncensored running locally at **256K context (`262,144` tok
 
 Clone `lordbagel42/glimmer`. The patched [llama.cpp](llama.cpp/) source is part of this repository. No submodule, model weights, credentials or GPU are required for the CPU checks.
 
-On Debian 12, run `.agents/setup` from the root. Amp runs it automatically before it saves a fresh snapshot. It installs build dependencies and builds the CPU server in `build/orb/bin`. After an edit, run `tools/check-cpu.sh` to rebuild and run the grammar and chat tests, including the Muse templates. Use `CMAKE_BUILD_PARALLEL_LEVEL=2` to limit memory use. These checks do not test CUDA kernels, generation quality or throughput.
+On Debian 12, run `.agents/setup` from the root. Amp runs it automatically before it saves a fresh snapshot. It installs build dependencies and builds the CPU server in `build/orb/bin`. After an edit, run `tools/glimmer check` to rebuild and run the grammar and chat tests, including the Muse templates. Use `CMAKE_BUILD_PARALLEL_LEVEL=2` to limit memory use. These checks do not test CUDA kernels, generation quality or throughput.
 
 ## Sync source to LEGION
 
@@ -17,14 +17,15 @@ The sync does not execute incoming scripts, build CUDA, or restart the live serv
 To install or update the sync on LEGION, first check that `amp` owns the checkout and `origin` fetches from `https://github.com/lordbagel42/glimmer.git`. Review the script and units before installation. The timer runs the installed copy, so a change to the sync itself requires a new installation.
 
 ```sh
-sudo install -Dm755 tools/sync-runner.sh /usr/local/libexec/glimmer-sync
+tools/glimmer --help >/dev/null   # builds build/glimmer
+sudo install -Dm755 build/glimmer /usr/local/libexec/glimmer
 sudo install -m644 systemd/glimmer-sync.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now glimmer-sync.timer
 journalctl -u glimmer-sync.service -n 20
 ```
 
-For GPU checks on LEGION, build in a separate worktree with the CUDA toolkit and the RTX 4080 target. Do not run the launchers or `tools/deploy.sh` against the live service as a build check.
+For GPU checks on LEGION, build in a separate worktree with the CUDA toolkit and the RTX 4080 target. Do not run `tools/glimmer start` or `tools/glimmer deploy` against the live service as a build check.
 
 ```sh
 cmake -S llama.cpp -B llama.cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -85,23 +86,23 @@ Optional persistent overrides (e.g. `PROSE_MODE=fast` or `VISION=off`) can be pl
 Manual start/stop (automatically delegates to / guards against the systemd service):
 
 ```sh
-./start.sh                  # 256K context + CPU vision (Q8_0, 24 threads) + DFlash2 on 127.0.0.1:8001
-./stop.sh
+tools/glimmer start            # 256K context + CPU vision (Q8_0, 24 threads) + DFlash2 on 127.0.0.1:8001
+tools/glimmer stop
 ```
 
 Modes & overrides:
 
 ```sh
-PROSE_MODE=smart ./start.sh            # default: unbiased local Tree FSD (auto-lossless on code/tools/confident tokens)
-PROSE_MODE=lossless ./start.sh         # 100% mathematically bit-exact speculative tree
-PROSE_MODE=fast ./start.sh             # per-step KL-budgeted typical acceptance (135-155 tok/s expository prose)
-VISION=off ./start.sh                  # text only, same fast DFlash2 tree path
-VISION=cpu ./start.sh                  # default: Q8_0 vision on 24 CPU threads, DFlash2 tree on GPU
-VISION=gpu ./start.sh                  # Q4_K_M vision on GPU, no DFlash2
-DFLASH2_TREE_MAX_NODES=0 ./start.sh    # disable speculative tree (linear DFlash2)
-DRAFT_LEARN= ./start.sh                # fixed drafter that does not learn
-KV_GLOBAL=q4_1 ./start.sh              # slightly higher global KV precision
-IMAGE_MAX_TOKENS=256 ./start.sh        # faster CPU vision at lower detail
+PROSE_MODE=smart tools/glimmer start            # default: unbiased local Tree FSD (auto-lossless on code/tools/confident tokens)
+PROSE_MODE=lossless tools/glimmer start         # 100% mathematically bit-exact speculative tree
+PROSE_MODE=fast tools/glimmer start             # per-step KL-budgeted typical acceptance (135-155 tok/s expository prose)
+VISION=off tools/glimmer start                  # text only, same fast DFlash2 tree path
+VISION=cpu tools/glimmer start                  # default: Q8_0 vision on 24 CPU threads, DFlash2 tree on GPU
+VISION=gpu tools/glimmer start                  # Q4_K_M vision on GPU, no DFlash2
+DFLASH2_TREE_MAX_NODES=0 tools/glimmer start    # disable speculative tree (linear DFlash2)
+DRAFT_LEARN= tools/glimmer start                # fixed drafter that does not learn
+KV_GLOBAL=q4_1 tools/glimmer start              # slightly higher global KV precision
+IMAGE_MAX_TOKENS=256 tools/glimmer start        # faster CPU vision at lower detail
 ```
 
 Recommended host OS settings (run once with sudo after reboot if not persisted):
@@ -177,4 +178,4 @@ For `fx`, add the level to the model's `reasoning_efforts` (the example settings
 - `models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf` (active CPU vision projector)
 - `models/mmproj-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (`VISION=gpu` projector)
 - `llama.cpp/` - patched source, with its [MIT license](llama.cpp/LICENSE)
-- `start.sh`, `stop.sh`, `fx-settings.example.json`
+- `tools/glimmer` (launcher and tools), `fx-settings.example.json`

@@ -1,0 +1,234 @@
+/// The work locks that all Glimmer threads share.
+///
+/// The locks are in `locks.json` on the `locks` branch of origin. A change is one commit on top of
+/// the commit that was read, so Git rejects the slower of two pushes.
+namespace glimmer
+
+const LOCK_REF: str = "refs/heads/locks"
+const LOCK_FILE: str = "locks.json"
+const LOCK_MAX_MINUTES: u64 = 240
+
+/// One lock, with its fields in the order that `locks.json` keeps them.
+@derive(std.Json)
+pub struct Lock {
+    doing: str
+    expires: str
+    owner: str
+    since: str
+}
+
+/// The locks at one commit of the `locks` branch. `head` is empty when there is no branch.
+struct LockState {
+    head: str
+    locks: Map<str, Lock>
+}
+
+@derive(cli.Command)
+pub enum LockAction {
+    @cli.Command(help: "Show all locks")
+    Status,
+    @cli.Command(help: "Take a lock, or renew your own")
+    Take {
+        @cli.Command(positional: true)
+        area: str,
+        @cli.Command(positional: true, help: "One sentence that explains the work")
+        doing: str,
+        @cli.Command(default: "60", help: "Minutes until the lock expires, 1 to 240")
+        minutes: u64,
+        @cli.Command(default: "0", help: "Minutes to wait for another holder")
+        wait: u64,
+    },
+    @cli.Command(help: "Free your lock")
+    Free {
+        @cli.Command(positional: true)
+        area: str,
+    },
+    @cli.Command(help: "Exit 0 only if you hold the lock")
+    Check {
+        @cli.Command(positional: true)
+        area: str,
+    },
+}
+
+/// Runs Git in the checkout and returns its output. `stdin` is the text that Git reads.
+priv fn git_run(args: Vec<str>, stdin: str) -> std.sys.Output needs { std.sys.Process, std.sys.Env } fails { Stop } {
+    let words: Vec<str> = ["git", "-C", root()?]
+    words.append_cloned(args)
+    let cmd = command(words)
+    let env = std.sys.Env.vars().filter { v => v.0 != "GIT_TERMINAL_PROMPT" }
+    cmd.env = .Some(["${v.0}=${v.1}" for v in env])
+    if cmd.env is .Some(entries) { entries.push("GIT_TERMINAL_PROMPT=0") }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        try { child.write_all(stdin)? } catch {
+            e => {
+                std.sys.IoChild.abort(move child)
+                fail e
+            }
+        }
+        child.close_stdin()
+        std.sys.IoChild.close(move child)?
+    } catch {
+        e => fail io_stop(e),
+    }
+}
+
+priv fn git(args: Vec<str>, stdin: str = "") -> str needs { std.sys.Process, std.sys.Env } fails { Stop } {
+    let out = git_run(args, stdin)?
+    if !exited_zero(out.status) { fail Stop { message: "git ${args[0]} failed: ${out.stderr.trim()}" } }
+    out.stdout.trim()
+}
+
+priv fn lock_head() -> str needs { std.sys.Process, std.sys.Env } fails { Stop } {
+    let line = git(["ls-remote", "origin", LOCK_REF])?
+    line.split("\t")[0].clone()
+}
+
+priv fn read_locks() -> LockState needs { std.sys.Process, std.sys.Env } fails { Stop } {
+    let head = lock_head()?
+    if head.is_empty() { return LockState { head, locks: Map.new() } }
+    let _ = git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", head.clone()])?
+    let text = git(["show", "$head:$LOCK_FILE"])?
+    let locks = try {
+        std.json.decode<Map<str, Lock>>(text)?
+    } catch {
+        e => fail Stop { message: "$LOCK_FILE: ${e.format()}" },
+    }
+    LockState { head, locks }
+}
+
+/// `locks` as the text of `locks.json`: sorted by area, with ASCII characters only.
+pub fn lock_text(locks: Map<str, Lock>) -> str {
+    let areas = locks.keys()
+    areas.sort()
+    let sorted: Map<str, Lock> = Map.new()
+    for area in areas {
+        if locks.lookup(area) is .Some(lock) { sorted.insert(area.clone(), lock.clone()) }
+    }
+    "${std.json.encode_pretty_with(sorted, std.json.PrettyOptions { escape_non_ascii: true })}\n"
+}
+
+/// Pushes `state` as one commit. Returns false when another thread changed the locks first.
+priv fn write_locks(state: LockState, message: str) -> bool needs { std.sys.Process, std.sys.Env } fails { Stop } {
+    let blob = git(["hash-object", "-w", "--stdin"], lock_text(state.locks))?
+    let tree = git(["mktree"], "100644 blob $blob\t$LOCK_FILE\n")?
+    let args: Vec<str> = ["-c", "user.name=glimmer-lock", "-c", "user.email=glimmer-lock@localhost", "commit-tree", tree]
+    if !state.head.is_empty() {
+        args.push("-p")
+        args.push(state.head.clone())
+    }
+    args.push("-m")
+    args.push(message.clone())
+    let commit = git(args)?
+    let push = git_run(["push", "--quiet", "--no-verify", "origin", "$commit:$LOCK_REF"], "")?
+    if exited_zero(push.status) { return true }
+    if lock_head()? == state.head { fail Stop { message: "git push failed: ${push.stderr.trim()}" } }
+    false
+}
+
+/// `t` in UTC without a fraction, such as `2026-12-22T19:14:19+00:00`.
+pub fn lock_time(t: std.time.Timestamp) -> str { "${std.time.format_civil(std.time.utc(t), "%FT%T")}+00:00" }
+
+pub fn Lock.expired(lock: Lock, now: std.time.Timestamp) -> bool fails { Stop } {
+    let end = try {
+        std.time.parse_rfc3339(lock.expires)?
+    } catch {
+        std.Malformed { .. } => fail Stop { message: "$LOCK_FILE: bad time ${lock.expires}" },
+    }
+    end.ns <= now.ns
+}
+
+pub fn Lock.describe(lock: Lock, area: str, now: std.time.Timestamp) -> str fails { Stop } {
+    let state = if lock.expired(now)? { "EXPIRED" } else { "LOCKED" }
+    "$area: $state by ${lock.owner}\n  doing: ${lock.doing}\n  since ${lock.since}, until ${lock.expires}"
+}
+
+/// Who asks for the lock: `agent`, or the Amp thread that runs this program.
+priv fn lock_owner(agent: Option<str>) -> str needs { std.sys.Env } fails { Stop } {
+    if agent is .Some(name) && !name.is_empty() { return name.clone() }
+    for name in ["AMP_THREAD_ID", "AGENT_THREAD_ID"] {
+        if std.sys.Env.var_non_empty(name) is .Some(id) { return "https://ampcode.com/threads/$id" }
+    }
+    fail Stop { message: "no Amp thread found: pass --agent NAME before the action" }
+}
+
+priv fn show_locks() needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    let locks = read_locks()?.locks
+    if locks.is_empty() { return say("No locks.")? }
+    let areas = locks.keys()
+    areas.sort()
+    for area in areas {
+        if locks.lookup(area) is .Some(lock) { say(lock.describe(area, std.sys.Clock.wall())?)? }
+    }
+}
+
+/// Stops unless `owner` holds an unexpired lock on `area`.
+priv fn check_lock(area: str, owner: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Stop } {
+    let now = std.sys.Clock.wall()
+    let held = match read_locks()?.locks.lookup(area) {
+        .Some(lock) => {
+            if lock.owner == owner && !lock.expired(now)? { return }
+            lock.describe(area, now)?
+        }
+        .None => "$area: free",
+    }
+    fail Stop { message: "You do not hold the $area lock.\n$held" }
+}
+
+/// Stops unless this Amp thread holds the lock on `area`.
+pub fn need_lock(area: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { Stop } {
+    check_lock(area, lock_owner(.None)?)?
+}
+
+priv fn free_lock(area: str, owner: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    loop {
+        let state = read_locks()?
+        let .Some(lock) = state.locks.lookup(area) else { return say("$area: already free")? }
+        if lock.owner != owner {
+            fail Stop { message: "This lock is not yours.\n${lock.describe(area, std.sys.Clock.wall())?}" }
+        }
+        let _ = state.locks.remove(area)
+        if write_locks(state, "free $area\n\n$owner")? { return say("$area: free")? }
+    }
+}
+
+priv fn take_lock(area: str, doing: str, minutes: u64, wait: u64, owner: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    if minutes < 1 || minutes > LOCK_MAX_MINUTES { fail Stop { message: "--minutes must be 1 to $LOCK_MAX_MINUTES" } }
+    let waited = std.time.Timer.start()
+    loop {
+        let state = read_locks()?
+        let now = std.sys.Clock.wall()
+        let since = lock_time(now)
+        let replaced = ""
+        if state.locks.lookup(area) is .Some(lock) {
+            if lock.owner == owner {
+                since = lock.since.clone()
+            } else if lock.expired(now)? {
+                replaced = lock.describe(area, now)?
+            } else {
+                if waited.elapsed_ms() / 60_000 >= wait { fail Stop { message: lock.describe(area, now)? } }
+                pause_ms(15_000)
+                continue
+            }
+        }
+        let end = std.time.Timestamp { ns: now.ns + minutes.to_i64() * 60_000_000_000 }
+        let lock = Lock { doing: doing.clone(), expires: lock_time(end), owner: owner.clone(), since }
+        let text = lock.describe(area, now)?
+        state.locks.insert(area.clone(), move lock)
+        if write_locks(state, "take $area: $doing\n\n$owner")? {
+            if !replaced.is_empty() { say("Replaced an expired lock. Make sure that its work stopped:\n$replaced")? }
+            return say(text)?
+        }
+    }
+}
+
+pub fn lock_command(agent: Option<str>, action: LockAction)
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Stop } {
+    match action {
+        .Status => show_locks()?,
+        .Take { area, doing, minutes, wait } => take_lock(area, doing, minutes, wait, lock_owner(agent)?)?,
+        .Free { area } => free_lock(area, lock_owner(agent)?)?,
+        .Check { area } => check_lock(area, lock_owner(agent)?)?,
+    }
+}

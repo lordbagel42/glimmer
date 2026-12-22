@@ -1,0 +1,7 @@
+Package {
+    name: "glimmer"
+    entry: "glimmer.main"
+    deps: [Dep { name: "gguf", source: .Blood, caps: [] }]
+    // `glimmer start` replaces itself with the server through execve.
+    ffi: Ffi {}
+}

@@ -1,0 +1,38 @@
+/// Builds the CPU server and runs the tests that need no model.
+namespace glimmer
+
+/// The memory that one compiler process may need.
+const JOB_BYTES: u64 = 1_610_612_736
+
+/// How many compiler processes fit in `cores` and in the cgroup limit `memory_max`.
+pub fn build_jobs(cores: u64, memory_max: str) -> u64 {
+    let slots = (std.num.parse_u64(memory_max.trim()) ?? std.u64.MAX) / JOB_BYTES
+    std.num.max(1, std.num.min(6, std.num.min(cores, slots)))
+}
+
+pub fn check_cpu() needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Stop } {
+    let dir = root()?
+    let build = "$dir/build/orb"
+    let jobs = match std.sys.Env.var_non_empty("CMAKE_BUILD_PARALLEL_LEVEL") {
+        .Some(n) => n,
+        .None => {
+            let cores = std.num.parse_u64(output_of(["nproc"])?) ?? 1
+            let memory = std.sys.Fs.read_text("/sys/fs/cgroup/memory.max") ?? "max"
+            "${build_jobs(cores, memory)}"
+        }
+    }
+    run_shown([
+        "cmake", "-S", "$dir/llama.cpp", "-B", build.clone(), "-G", "Ninja",
+        "-DCMAKE_BUILD_TYPE=Debug", "-DCMAKE_CXX_FLAGS_DEBUG=-g0", "-DCMAKE_C_FLAGS_DEBUG=-g0",
+        "-DGGML_NATIVE=OFF", "-DGGML_CUDA=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
+        "-DLLAMA_BUILD_UI=OFF", "-DLLAMA_USE_PREBUILT_UI=OFF", "-DLLAMA_BUILD_TESTS=ON", "-DLLAMA_BUILD_SERVER=ON",
+    ])?
+    run_shown([
+        "cmake", "--build", build.clone(), "-j", jobs,
+        "--target", "llama-server", "test-chat", "test-grammar-parser",
+    ])?
+    run_shown([
+        "ctest", "--test-dir", build, "--output-on-failure", "--no-tests=error",
+        "-R", "^(test-chat|test-grammar-parser)$",
+    ])?
+}
