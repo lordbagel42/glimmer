@@ -5,12 +5,6 @@
     "owner": "https://ampcode.com/threads/T-01a29ab4-31b6-752c-945c-5749721e6f1f",
     "since": "2026-12-22T19:14:19+00:00"
   },
-  "legion": {
-    "doing": "L2 prefetch tests and server A/B",
-    "expires": "2026-12-22T21:43:44+00:00",
-    "owner": "https://ampcode.com/threads/T-01a29e5e-b026-724b-b4b9-3c7bbaa31f1f",
-    "since": "2026-12-22T20:35:20+00:00"
-  },
   "mmq-few": {
     "doing": "Speed up the 16-token target pass: table decoding and integer sums for IQ2_XS and IQ3_S in mmq-few.cu",
     "expires": "2026-12-22T23:32:51+00:00",
