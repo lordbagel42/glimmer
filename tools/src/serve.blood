@@ -132,6 +132,8 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
         "--temp", "1.0",
         "--top-p", "0.95",
         "--top-k", "64",
+        "--repeat-last-n", setting("REPEAT_LAST_N", "256"),
+        "--frequency-penalty", setting("FREQUENCY_PENALTY", "0.15"),
         "--host", "127.0.0.1",
         "--port", port.clone(),
         "--metrics",
