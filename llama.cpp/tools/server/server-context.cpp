@@ -7255,12 +7255,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
         turn->base.erase(key);
     }
     if (glimmer_is_persistent_effort(body)) {
-        // each pass uses the server default reasoning effort
         turn->base.erase("reasoning_effort");
         turn->base.erase("reasoning");
     }
     turn->tools = body.contains("tools") && body["tools"].is_array() ? body["tools"] : json::array();
     for (const auto & tool : glimmer_server_tools()) {
+    if (!turn->base.contains("reasoning_effort") && !turn->base.contains("reasoning")) {
+        turn->base["reasoning_effort"] = "xhigh"; // the highest level that Muse accepts
+    }
         turn->tools.push_back(tool);
     }
     const auto clock = glimmer_clock_json(turn->session);
