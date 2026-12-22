@@ -993,9 +993,31 @@ static __global__ void mul_mat_q_few(
     }
     const int4 * GGML_CUDA_RESTRICT y = y_ptr + (int64_t(sample_dst)*nchannels + channel_dst)*nunits*ncg*y_int4;
 
+    // The warps read the units of a row in turns, in pieces too short for the full DRAM bandwidth. So before a stage is loaded, the warps together
+    // prefetch the stages of all warps into L2: each warp takes a part of the rows and the cache lines that start in these units.
+    auto prefetch_stages = [&](const int iu0) {
+        constexpr int nrows_warp   = nrows/nwarps;
+        constexpr int nbytes_piece = nwarps*nunits_stage*unit_size;
+        constexpr int nlines       = (nbytes_piece + 127)/128;
+        const char * x_end = x + int64_t(nrows_x)*stride_row_x;
+#pragma unroll
+        for (int c0 = 0; c0 < nrows_warp*nlines; c0 += warp_size) {
+            const int    c   = c0 + threadIdx.x;
+            const int    row = row0 + threadIdx.y*nrows_warp + c/nlines;
+            const char * src = x + int64_t(row)*stride_row_x + int64_t(iu0)*unit_size;
+            const char * p   = (const char *) (((uintptr_t) src + 127) & ~uintptr_t(127)) + 128*(c % nlines);
+            if (c < nrows_warp*nlines && p < src + nbytes_piece && p < x_end) {
+                ggml_cuda_prefetch_l2(p);
+            }
+        }
+    };
+
     // No bounds check for the units, the gate makes nunits a multiple of nunits_stage.
     // The extra bytes of unaligned data are inside the allocation, which ggml aligns and pads to 128 bytes.
     auto load_stage = [&](const int stage, const int iu0) {
+        if constexpr (lut) {
+            prefetch_stages(iu0 - iu_begin);
+        }
         const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage*nbytes_stage);
 #pragma unroll
         for (int c0 = 0; c0 < ncopies; c0 += warp_size) {
@@ -1571,6 +1593,10 @@ static int mmq_few_nmt(const ggml_type type, const int ncg, const int64_t nrows_
     // For long-K or moderate-M IQ2_XXS and IQ3_S matrices (K>=12288 or M<=8448), nmt=1 has 2x more blocks
     if ((type == GGML_TYPE_IQ2_XXS || (type == GGML_TYPE_IQ3_S && ncg == 2)) &&
         (ncols_x >= 12288 || nrows_x <= 8448) && nrows_x < int64_t(nsm)*8*MMQ_FEW_NROWS) {
+        return 1;
+    }
+    // Few 32-row blocks load the GPU cores unevenly.
+    if (type == GGML_TYPE_IQ2_XS && ncg <= 3 && nrows_x < int64_t(nsm)*10*MMQ_FEW_NROWS) {
         return 1;
     }
     return mmq_few_tall_supported(type, ncg) && !fp4 && nrows_x >= int64_t(nsm)*2*MMQ_FEW_NROWS ? 2 : 1;
