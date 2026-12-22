@@ -7270,7 +7270,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_persistent_chat(cons
         " (" + std::to_string(clock["work_budget_remaining_seconds"].get<int64_t>() / 60) + " minutes remain).";
     if (last_role == "tool") {
         if (!budget_note.empty()) {
-            turn->messages.push_back({{"role", "user"}, {"content", "[Glimmer Persistent mode]" + budget_note + " Continue the task. Do not mention this note."}});
+            // part of the tool result: a user message here would look like a new request to the model
+            const std::string note = "\n\n[Glimmer Persistent mode]" + budget_note + " Continue the task. Do not mention this note.";
+            auto & content = turn->messages.back()["content"];
+            if (content.is_array()) {
+                content.push_back({{"type", "text"}, {"text", note}});
+            } else {
+                content = (content.is_string() ? content.get<std::string>() : "") + note;
+            }
         }
     } else {
         turn->messages.push_back({{"role", "user"}, {"content",
