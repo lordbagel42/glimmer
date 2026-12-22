@@ -11,7 +11,7 @@ pub extern service Driver {
     fn alloc(mut at: u64, bytes: u64) -> i32 = "cuMemAlloc_v2"
     fn free(at: u64) -> i32 = "cuMemFree_v2"
     fn alloc_host(mut at: u64, bytes: u64) -> i32 = "cuMemAllocHost_v2"
-    fn write_host(to: u64, from: [u64]) -> u64 = "memcpy"
+    fn write_host(to: u64, @ptr from: [u64], bytes: u64) -> u64 = "memcpy"
     fn upload_i8(to: u64, @ptr from: [i8], bytes: u64) -> i32 = "cuMemcpyHtoD_v2"
     fn upload_i32(to: u64, @ptr from: [i32], bytes: u64) -> i32 = "cuMemcpyHtoD_v2"
     fn upload_f32(to: u64, @ptr from: [f32], bytes: u64) -> i32 = "cuMemcpyHtoD_v2"
@@ -135,7 +135,7 @@ pub fn Device.run(device: Device, kernel: str, args: Args, grid: (u32, u32), thr
     // `cuLaunchKernel` takes addresses, so the byte count and the parameters go to memory with a known address.
     let staged: Vec<u64> = [args.words.len() * 8 - if args.half { 4 } else { 0 }]
     staged.append_cloned(args.words)
-    let _ = Driver.write_host(device.staging, staged)
+    let _ = Driver.write_host(device.staging, staged, staged.len() * 8)
     // CU_LAUNCH_PARAM_BUFFER_POINTER, CU_LAUNCH_PARAM_BUFFER_SIZE, CU_LAUNCH_PARAM_END
     let extra: [u64; 5] = [1, device.staging + 8, 2, device.staging, 0]
     ok(Driver.launch(function, grid.0, grid.1, 1, threads, 1, 1, 0, 0, 0, extra), "cuLaunchKernel $kernel")?
