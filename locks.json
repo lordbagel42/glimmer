@@ -4,5 +4,11 @@
     "expires": "2026-12-22T23:14:19+00:00",
     "owner": "https://ampcode.com/threads/T-01a29ab4-31b6-752c-945c-5749721e6f1f",
     "since": "2026-12-22T19:14:19+00:00"
+  },
+  "tools": {
+    "doing": "Rewrite the Glimmer launchers and tools (start.sh, stop.sh, tools/) in Blood",
+    "expires": "2026-12-23T01:56:35+00:00",
+    "owner": "https://ampcode.com/threads/T-01a29fbc-9581-7472-8aee-1a204bd88ccb",
+    "since": "2026-12-22T21:56:35+00:00"
   }
 }
