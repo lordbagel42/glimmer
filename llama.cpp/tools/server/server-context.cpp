@@ -1375,6 +1375,17 @@ private:
 
         flush_prompt_cache();
 
+        if (ctx_tgt && !params_base.cl_dir.empty()) {
+            llama_cl_status cl_st = {};
+            if (llama_cl_get_status(ctx_tgt, &cl_st) && cl_st.initialized) {
+                if (llama_cl_save(ctx_tgt, params_base.cl_dir.c_str())) {
+                    SRV_INF("Glimmer-CL saved state to '%s'\n", params_base.cl_dir.c_str());
+                } else {
+                    SRV_ERR("Glimmer-CL failed to save state to '%s'\n", params_base.cl_dir.c_str());
+                }
+            }
+        }
+
         spec.reset();
         spec_init.reset();
 
@@ -1560,6 +1571,34 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        if (!params_base.cl_dir.empty()) {
+            llama_cl_params cl_params = llama_cl_default_params();
+            cl_params.auto_learn         = params_base.cl_auto_learn;
+            cl_params.episodic_enabled   = params_base.cl_episodic;
+            cl_params.lr                 = params_base.cl_lr;
+            cl_params.snr_threshold      = params_base.cl_snr_threshold;
+            cl_params.surprise_threshold = params_base.cl_surprise_threshold;
+            cl_params.enabled            = true;
+            if (llama_cl_init(ctx_tgt, cl_params)) {
+                SRV_INF("Glimmer-CL initialized (dir='%s', auto_learn=%d, episodic=%d, lr=%g, snr=%.3f, surprise=%.3f)\n",
+                        params_base.cl_dir.c_str(),
+                        (int) cl_params.auto_learn,
+                        (int) cl_params.episodic_enabled,
+                        cl_params.lr,
+                        cl_params.snr_threshold,
+                        cl_params.surprise_threshold);
+                if (std::filesystem::exists(params_base.cl_dir)) {
+                    if (llama_cl_load(ctx_tgt, params_base.cl_dir.c_str())) {
+                        SRV_INF("Glimmer-CL loaded state from '%s'\n", params_base.cl_dir.c_str());
+                    } else {
+                        SRV_WRN("Glimmer-CL directory '%s' exists but failed to load state (starting fresh)\n", params_base.cl_dir.c_str());
+                    }
+                }
+            } else {
+                SRV_ERR("failed to initialize Glimmer-CL (dir='%s')\n", params_base.cl_dir.c_str());
+            }
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -3444,6 +3483,98 @@ private:
         return n_read;
     }
 
+    json cl_status_to_json(const llama_cl_status & st) const {
+        return json {
+            {"enabled",              st.enabled},
+            {"dir",                  params_base.cl_dir},
+            {"steps",                st.total_steps},
+            {"total_tokens_learned", st.total_tokens_learned},
+            {"mean_surprise",        st.mean_surprise},
+            {"snr_pass_rate",        st.snr_pass_rate},
+            {"plastic_l2_norm",      st.plastic_l2_norm},
+            {"episodic_count",       st.episodic_count},
+            {"episodic_hits",        st.episodic_hits},
+            {"value_forecast",       st.value_forecast},
+            {"last_td_credit",       st.last_td_credit},
+            {"auto_learn",           st.auto_learn},
+            {"episodic_enabled",     st.episodic_enabled},
+        };
+    }
+
+    bool all_slots_idle() const {
+        for (const auto & slot : slots) {
+            if (slot.is_processing()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool cl_auto_learn_enabled() const {
+        if (!ctx_tgt) {
+            return false;
+        }
+        llama_cl_status st = {};
+        return llama_cl_get_status(ctx_tgt, &st) && st.initialized && st.enabled && st.auto_learn;
+    }
+
+    // Runs llama_cl_learn_tokens safely on seq_id = 0 while preserving slot 0's KV state.
+    // Caller must ensure all_slots_idle() is true.
+    int32_t cl_learn_tokens_safe(const llama_tokens & tokens, int passes, float weight_scale) {
+        if (!ctx_tgt || tokens.size() < 2 || passes < 1) {
+            return 0;
+        }
+
+        server_slot * slot0 = get_slot_by_id(0);
+        std::vector<uint8_t> saved_seq0;
+        const bool had_prompt0 = slot0 && slot0->prompt.n_tokens() > 0;
+        if (had_prompt0 && !slot0->shares_cells) {
+            const size_t sz = llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (sz > 0) {
+                saved_seq0.resize(sz);
+                const size_t got = llama_state_seq_get_data_ext(ctx_tgt, saved_seq0.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+                if (got != sz) {
+                    SRV_WRN("Glimmer-CL failed to snapshot seq 0 KV state (%zu/%zu bytes); will clear slot 0 cache\n", got, sz);
+                    saved_seq0.clear();
+                }
+            }
+        }
+
+        int32_t total_learned = 0;
+        for (int p = 0; p < passes; ++p) {
+            total_learned += llama_cl_learn_tokens(ctx_tgt, tokens.data(), (int32_t) tokens.size(), weight_scale);
+        }
+
+        if (auto * mem = llama_get_memory(ctx_tgt)) {
+            llama_memory_seq_rm(mem, 0, -1, -1);
+        }
+
+        if (!saved_seq0.empty()) {
+            const size_t put = llama_state_seq_set_data_ext(ctx_tgt, saved_seq0.data(), saved_seq0.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (put != saved_seq0.size()) {
+                SRV_WRN("Glimmer-CL failed to restore seq 0 KV state (%zu/%zu bytes); clearing slot 0 cache\n", put, saved_seq0.size());
+                if (slot0) {
+                    slot0->prompt_clear();
+                }
+            }
+        } else if (slot0 && (had_prompt0 || slot0->shares_cells)) {
+            slot0->prompt_clear();
+        }
+
+        return total_learned;
+    }
+
+    void maybe_cl_auto_learn_turn(const llama_tokens & all_tokens) {
+        if (all_tokens.size() < 2 || !cl_auto_learn_enabled() || !all_slots_idle()) {
+            return;
+        }
+        constexpr size_t MAX_AUTO_LEARN_TOKENS = 256;
+        const size_t start = all_tokens.size() > MAX_AUTO_LEARN_TOKENS ? all_tokens.size() - MAX_AUTO_LEARN_TOKENS : 0;
+        llama_tokens turn_tokens(all_tokens.begin() + start, all_tokens.end());
+        const int32_t learned = cl_learn_tokens_safe(turn_tokens, 1, 0.25f);
+        SRV_DBG("Glimmer-CL post-turn auto_learn: %zu accepted tokens -> %d learned\n", turn_tokens.size(), learned);
+    }
+
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
@@ -3866,6 +3997,205 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CL_STATUS:
+                {
+                    llama_cl_status st = {};
+                    llama_cl_get_status(ctx_tgt, &st);
+                    auto res = std::make_unique<server_task_result_cl>();
+                    res->id = task.id;
+                    res->data = json {
+                        {"enabled",              st.enabled},
+                        {"dir",                  params_base.cl_dir},
+                        {"steps",                st.total_steps},
+                        {"total_tokens_learned", st.total_tokens_learned},
+                        {"mean_surprise",        st.mean_surprise},
+                        {"snr_pass_rate",        st.snr_pass_rate},
+                        {"plastic_l2_norm",      st.plastic_l2_norm},
+                        {"episodic_count",       st.episodic_count},
+                        {"episodic_hits",        st.episodic_hits},
+                        {"value_forecast",       st.value_forecast},
+                        {"last_td_credit",       st.last_td_credit},
+                        {"auto_learn",           st.auto_learn},
+                        {"episodic_enabled",     st.episodic_enabled},
+                    };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CL_CONFIG:
+                {
+                    llama_cl_status st = {};
+                    if (!llama_cl_get_status(ctx_tgt, &st) || !st.initialized) {
+                        send_error(task, "Glimmer-CL is not initialized (start server with --continual-learn <dir>)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const json & body = task.cl_body;
+                    if (body.contains("auto_learn")) {
+                        llama_cl_set_auto_learn(ctx_tgt, body.at("auto_learn").get<bool>());
+                    }
+                    if (body.contains("episodic_enabled")) {
+                        llama_cl_set_episodic_enabled(ctx_tgt, body.at("episodic_enabled").get<bool>());
+                    }
+                    if (body.contains("lr")) {
+                        llama_cl_set_lr(ctx_tgt, body.at("lr").get<float>());
+                    }
+                    if (body.contains("snr_threshold")) {
+                        llama_cl_set_snr_threshold(ctx_tgt, body.at("snr_threshold").get<float>());
+                    }
+                    if (body.contains("surprise_threshold")) {
+                        llama_cl_set_surprise_threshold(ctx_tgt, body.at("surprise_threshold").get<float>());
+                    }
+                    if (body.contains("consolidate") && body.at("consolidate").get<bool>()) {
+                        llama_cl_consolidate(ctx_tgt);
+                    }
+                    llama_cl_get_status(ctx_tgt, &st);
+                    auto res = std::make_unique<server_task_result_cl>();
+                    res->id = task.id;
+                    res->data = json {
+                        {"enabled",              st.enabled},
+                        {"dir",                  params_base.cl_dir},
+                        {"steps",                st.total_steps},
+                        {"total_tokens_learned", st.total_tokens_learned},
+                        {"mean_surprise",        st.mean_surprise},
+                        {"snr_pass_rate",        st.snr_pass_rate},
+                        {"plastic_l2_norm",      st.plastic_l2_norm},
+                        {"episodic_count",       st.episodic_count},
+                        {"episodic_hits",        st.episodic_hits},
+                        {"value_forecast",       st.value_forecast},
+                        {"last_td_credit",       st.last_td_credit},
+                        {"auto_learn",           st.auto_learn},
+                        {"episodic_enabled",     st.episodic_enabled},
+                    };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CL_FEEDBACK:
+                {
+                    llama_cl_status st = {};
+                    if (!llama_cl_get_status(ctx_tgt, &st) || !st.initialized) {
+                        send_error(task, "Glimmer-CL is not initialized (start server with --continual-learn <dir>)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const float goal_met = task.cl_body.at("goal_met").get<float>();
+                    llama_cl_feedback(ctx_tgt, goal_met);
+                    llama_cl_get_status(ctx_tgt, &st);
+                    auto res = std::make_unique<server_task_result_cl>();
+                    res->id = task.id;
+                    res->data = json {
+                        {"ok",             true},
+                        {"value_forecast", st.value_forecast},
+                        {"last_td_credit", st.last_td_credit},
+                    };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CL_RESET:
+                {
+                    llama_cl_status st = {};
+                    if (!llama_cl_get_status(ctx_tgt, &st) || !st.initialized) {
+                        send_error(task, "Glimmer-CL is not initialized (start server with --continual-learn <dir>)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const json & body = task.cl_body;
+                    const bool do_all      = body.contains("all")      && body.at("all").get<bool>();
+                    const bool do_fast     = body.contains("fast")     && body.at("fast").get<bool>();
+                    const bool do_episodic = body.contains("episodic") && body.at("episodic").get<bool>();
+                    if (do_all) {
+                        llama_cl_reset_all(ctx_tgt);
+                    } else {
+                        if (do_fast) {
+                            llama_cl_reset_plastic(ctx_tgt);
+                        }
+                        if (do_episodic) {
+                            llama_cl_reset_episodic(ctx_tgt);
+                        }
+                    }
+                    llama_cl_get_status(ctx_tgt, &st);
+                    auto res = std::make_unique<server_task_result_cl>();
+                    res->id = task.id;
+                    res->data = json {
+                        {"enabled",              st.enabled},
+                        {"dir",                  params_base.cl_dir},
+                        {"steps",                st.total_steps},
+                        {"total_tokens_learned", st.total_tokens_learned},
+                        {"mean_surprise",        st.mean_surprise},
+                        {"snr_pass_rate",        st.snr_pass_rate},
+                        {"plastic_l2_norm",      st.plastic_l2_norm},
+                        {"episodic_count",       st.episodic_count},
+                        {"episodic_hits",        st.episodic_hits},
+                        {"value_forecast",       st.value_forecast},
+                        {"last_td_credit",       st.last_td_credit},
+                        {"auto_learn",           st.auto_learn},
+                        {"episodic_enabled",     st.episodic_enabled},
+                    };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CL_CHECKPOINT:
+                {
+                    llama_cl_status st = {};
+                    if (!llama_cl_get_status(ctx_tgt, &st) || !st.initialized) {
+                        send_error(task, "Glimmer-CL is not initialized (start server with --continual-learn <dir>)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const json & body = task.cl_body;
+                    const std::string action = body.at("action").get<std::string>();
+                    std::string target_dir = params_base.cl_dir;
+                    if (body.contains("dir") && body.at("dir").is_string()) {
+                        const std::string override_dir = body.at("dir").get<std::string>();
+                        if (!override_dir.empty()) {
+                            target_dir = override_dir;
+                        }
+                    }
+                    if (target_dir.empty()) {
+                        send_error(task, "No checkpoint directory specified", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    bool ok = false;
+                    if (action == "save") {
+                        ok = llama_cl_save(ctx_tgt, target_dir.c_str());
+                    } else if (action == "load") {
+                        ok = llama_cl_load(ctx_tgt, target_dir.c_str());
+                    } else {
+                        send_error(task, "Invalid action: must be 'save' or 'load'", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    auto res = std::make_unique<server_task_result_cl>();
+                    res->id = task.id;
+                    res->data = json {
+                        {"ok",  ok},
+                        {"dir", target_dir},
+                    };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CL_LEARN:
+                {
+                    llama_cl_status st = {};
+                    if (!llama_cl_get_status(ctx_tgt, &st) || !st.initialized) {
+                        send_error(task, "Glimmer-CL is not initialized (start server with --continual-learn <dir>)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (!all_slots_idle()) {
+                        send_error(task, "Cannot run /cl/learn while slots are actively processing", ERROR_TYPE_UNAVAILABLE);
+                        break;
+                    }
+                    const json & body = task.cl_body;
+                    const std::string text = body.at("text").get<std::string>();
+                    const int passes = body.contains("passes") ? body.at("passes").get<int>() : 1;
+                    const float weight_scale = body.contains("weight_scale") ? body.at("weight_scale").get<float>() : 1.0f;
+                    const llama_tokens tokens = common_tokenize(ctx_tgt, text, true, false);
+                    if (tokens.size() < 2) {
+                        send_error(task, "Field 'text' must tokenize to at least 2 tokens", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const int32_t learned = cl_learn_tokens_safe(tokens, passes, weight_scale);
+                    llama_cl_get_status(ctx_tgt, &st);
+                    auto res = std::make_unique<server_task_result_cl>();
+                    res->id = task.id;
+                    res->data = json {
+                        {"ok",      true},
+                        {"tokens",  tokens.size()},
+                        {"passes",  passes},
+                        {"learned", learned},
+                        {"status",  cl_status_to_json(st)},
+                    };
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -5763,9 +6093,15 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
+                llama_tokens turn_tokens;
+                if (cl_auto_learn_enabled() && slot.task && !slot.task->is_child() && !slot.task->is_stateless() &&
+                    slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                    turn_tokens = slot.prompt.tokens.get_text_tokens();
+                }
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
+                maybe_cl_auto_learn_turn(turn_tokens);
 
                 return;
             }
@@ -6671,9 +7007,15 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    llama_tokens turn_tokens;
+                    if (cl_auto_learn_enabled() && slot.task && !slot.task->is_child() && !slot.task->is_stateless() &&
+                        slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
+                        turn_tokens = slot.prompt.tokens.get_text_tokens();
+                    }
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
+                    maybe_cl_auto_learn_turn(turn_tokens);
 
                     return;
                 }
@@ -9214,6 +9556,125 @@ void server_routes::init_routes() {
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
         res->ok(result->to_json());
         return res;
+    };
+
+    auto dispatch_cl_task = [this](const server_http_req & req, server_task_type type, json body) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(type);
+            task.id = rd.get_new_id();
+            task.cl_body = std::move(body);
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        GGML_ASSERT(dynamic_cast<server_task_result_cl*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_cl_status = [dispatch_cl_task](const server_http_req & req) {
+        return dispatch_cl_task(req, SERVER_TASK_TYPE_CL_STATUS, json::object());
+    };
+
+    this->post_cl_config = [this, dispatch_cl_task](const server_http_req & req) {
+        const json body = req.body.empty() ? json::object() : json::parse(req.body);
+        if (!body.is_object()) {
+            auto res = create_response();
+            res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        for (const char * key : {"auto_learn", "episodic_enabled", "consolidate"}) {
+            if (body.contains(key) && !body.at(key).is_boolean()) {
+                auto res = create_response();
+                res->error(format_error_response(std::string("Field '") + key + "' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+        for (const char * key : {"lr", "snr_threshold", "surprise_threshold"}) {
+            if (body.contains(key) && !body.at(key).is_number()) {
+                auto res = create_response();
+                res->error(format_error_response(std::string("Field '") + key + "' must be a number", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+        return dispatch_cl_task(req, SERVER_TASK_TYPE_CL_CONFIG, body);
+    };
+
+    this->post_cl_feedback = [this, dispatch_cl_task](const server_http_req & req) {
+        const json body = json::parse(req.body);
+        if (!body.is_object() || !body.contains("goal_met") || !body.at("goal_met").is_number()) {
+            auto res = create_response();
+            res->error(format_error_response("Request body must be a JSON object with numeric 'goal_met' in [0.0, 1.0]", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        return dispatch_cl_task(req, SERVER_TASK_TYPE_CL_FEEDBACK, body);
+    };
+
+    this->post_cl_reset = [this, dispatch_cl_task](const server_http_req & req) {
+        const json body = req.body.empty() ? json::object() : json::parse(req.body);
+        if (!body.is_object()) {
+            auto res = create_response();
+            res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        for (const char * key : {"episodic", "fast", "all"}) {
+            if (body.contains(key) && !body.at(key).is_boolean()) {
+                auto res = create_response();
+                res->error(format_error_response(std::string("Field '") + key + "' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        }
+        return dispatch_cl_task(req, SERVER_TASK_TYPE_CL_RESET, body);
+    };
+
+    this->post_cl_checkpoint = [this, dispatch_cl_task](const server_http_req & req) {
+        const json body = json::parse(req.body);
+        if (!body.is_object() || !body.contains("action") || !body.at("action").is_string()) {
+            auto res = create_response();
+            res->error(format_error_response("Request body must be a JSON object with string 'action' ('save' or 'load')", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string action = body.at("action").get<std::string>();
+        if (action != "save" && action != "load") {
+            auto res = create_response();
+            res->error(format_error_response("Field 'action' must be 'save' or 'load'", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (body.contains("dir") && !body.at("dir").is_string() && !body.at("dir").is_null()) {
+            auto res = create_response();
+            res->error(format_error_response("Field 'dir' must be a string", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        return dispatch_cl_task(req, SERVER_TASK_TYPE_CL_CHECKPOINT, body);
+    };
+
+    this->post_cl_learn = [this, dispatch_cl_task](const server_http_req & req) {
+        const json body = json::parse(req.body);
+        if (!body.is_object() || !body.contains("text") || !body.at("text").is_string() || body.at("text").get<std::string>().empty()) {
+            auto res = create_response();
+            res->error(format_error_response("Request body must be a JSON object with non-empty string 'text'", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (body.contains("passes") && (!body.at("passes").is_number_integer() || body.at("passes").get<int>() < 1)) {
+            auto res = create_response();
+            res->error(format_error_response("Field 'passes' must be an integer >= 1", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (body.contains("weight_scale") && (!body.at("weight_scale").is_number() || body.at("weight_scale").get<float>() < 0.0f)) {
+            auto res = create_response();
+            res->error(format_error_response("Field 'weight_scale' must be a non-negative number", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        return dispatch_cl_task(req, SERVER_TASK_TYPE_CL_LEARN, body);
     };
 }
 

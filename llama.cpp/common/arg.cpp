@@ -4004,6 +4004,62 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--continual-learn"}, "DIR",
+        "enable Glimmer-CL continual learning and persist state in DIR (default: disabled)",
+        [](common_params & params, const std::string & value) {
+            params.cl_dir = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONTINUAL_LEARN"));
+    add_opt(common_arg(
+        {"--cl-auto-learn"},
+        {"--no-cl-auto-learn"},
+        string_format("enable automatic Glimmer-CL learning during decode when --continual-learn is set (default: %s)", params.cl_auto_learn ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cl_auto_learn = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cl-episodic"},
+        {"--no-cl-episodic"},
+        string_format("enable Glimmer-CL episodic memory when --continual-learn is set (default: %s)", params.cl_episodic ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.cl_episodic = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cl-lr"}, "LR",
+        string_format("Glimmer-CL base learning rate (default: %g)", params.cl_lr),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!(v >= 0.0f)) {
+                throw std::invalid_argument("invalid value for --cl-lr: must be >= 0");
+            }
+            params.cl_lr = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cl-snr-threshold"}, "THRESH",
+        string_format("Glimmer-CL soft SNR gate threshold (default: %.2f)", params.cl_snr_threshold),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!(v >= 0.0f)) {
+                throw std::invalid_argument("invalid value for --cl-snr-threshold: must be >= 0");
+            }
+            params.cl_snr_threshold = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--cl-surprise-threshold"}, "NATS",
+        string_format("Glimmer-CL surprise threshold in nats (default: %.2f)", params.cl_surprise_threshold),
+        [](common_params & params, const std::string & value) {
+            const float v = std::stof(value);
+            if (!(v >= 0.0f)) {
+                throw std::invalid_argument("invalid value for --cl-surprise-threshold: must be >= 0");
+            }
+            params.cl_surprise_threshold = v;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--sleep-idle-seconds"}, "SECONDS",
         string_format("number of seconds of idleness after which the server will sleep (default: %d; -1 = disabled)", params.sleep_idle_seconds),
         [](common_params & params, int value) {

@@ -1703,6 +1703,7 @@ void llm_graph_result::reset() {
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
+    t_cl_inp.clear();
 
     t_sampled.clear();
     t_sampled_probs.clear();
@@ -1763,6 +1764,14 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
             if (embeddings_layer_inp[il]) {
                 GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
                 ggml_set_output(t_layer_inp[il]);
+            }
+        }
+    }
+    // keep Glimmer-CL pre-adapter inputs alive when capturing for online learning
+    if (params.cl_capture) {
+        for (auto * tensor : t_cl_inp) {
+            if (tensor != nullptr) {
+                ggml_set_output(tensor);
             }
         }
     }
@@ -1877,6 +1886,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
     w_scales         (params.w_scales),
+    cl_state         (params.cl_state),
+    cl_enabled       (params.cl_enabled),
+    cl_capture       (params.cl_capture),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),

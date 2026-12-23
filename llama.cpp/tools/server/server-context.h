@@ -144,6 +144,12 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    server_http_context::handler_t get_cl_status;
+    server_http_context::handler_t post_cl_config;
+    server_http_context::handler_t post_cl_feedback;
+    server_http_context::handler_t post_cl_reset;
+    server_http_context::handler_t post_cl_checkpoint;
+    server_http_context::handler_t post_cl_learn;
 
     // to be used in router mode
     json get_model_info() const;

@@ -25,6 +25,7 @@ struct llama_hadamard;
 
 class llama_moe_cache;
 struct llama_weight_scales;
+struct llama_continual_state;
 
 struct llama_memory_context_i;
 
@@ -917,6 +918,10 @@ struct llm_graph_params {
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
 
+    const llama_continual_state * cl_state   = nullptr;
+    bool                          cl_enabled = false;
+    bool                          cl_capture = false;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     static bool samplers_equal(
@@ -1024,7 +1029,10 @@ struct llm_graph_params {
             gtype == other.gtype &&
             cvec  == other.cvec  &&
             loras == other.loras &&
-            cross == other.cross;
+            cross == other.cross &&
+            cl_state   == other.cl_state   &&
+            cl_enabled == other.cl_enabled &&
+            cl_capture == other.cl_capture;
     }
 };
 
@@ -1090,6 +1098,7 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    std::vector<ggml_tensor *> t_cl_inp; // pre-adapter residual inputs for Glimmer-CL
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1202,6 +1211,9 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
     const llama_weight_scales * w_scales;
+    const llama_continual_state * cl_state;
+    const bool cl_enabled;
+    const bool cl_capture;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

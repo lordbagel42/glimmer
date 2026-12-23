@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-continual.h"
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -208,6 +209,22 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
 
         cur = ggml_add(ctx0, cur, ffn_inp);
         cur = build_cvec(cur, il);
+        if (cl_state && cl_enabled) {
+            const int32_t cl_k = cl_state->layer_slot(il);
+            if (cl_k >= 0) {
+                if (cl_capture) {
+                    if (res->t_cl_inp.size() < cl_state->adapters.size()) {
+                        res->t_cl_inp.resize(cl_state->adapters.size(), nullptr);
+                    }
+                    res->t_cl_inp[cl_k] = cur;
+                }
+                const auto & ad = cl_state->adapters[cl_k];
+                ggml_tensor * h_a = ggml_mul_mat(ctx0, ad.A_dev, cur);
+                h_a = ggml_silu(ctx0, h_a);
+                ggml_tensor * h_b = ggml_mul_mat(ctx0, ad.B_dev, h_a);
+                cur = ggml_add(ctx0, cur, h_b);
+            }
+        }
         cb(cur, "l_out", il);
 
         inpL = cur;
@@ -218,6 +235,22 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
     // final norm
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
     cb(cur, "result_norm", -1);
+    if (cl_state && cl_enabled) {
+        const int32_t cl_k = cl_state->res_mem_slot();
+        if (cl_k >= 0) {
+            if (cl_capture) {
+                if (res->t_cl_inp.size() < cl_state->adapters.size()) {
+                    res->t_cl_inp.resize(cl_state->adapters.size(), nullptr);
+                }
+                res->t_cl_inp[cl_k] = cur;
+            }
+            const auto & ad = cl_state->adapters[cl_k];
+            ggml_tensor * h_a = ggml_mul_mat(ctx0, ad.A_dev, cur);
+            h_a = ggml_silu(ctx0, h_a);
+            ggml_tensor * h_b = ggml_mul_mat(ctx0, ad.B_dev, h_a);
+            cur = ggml_add(ctx0, cur, h_b);
+        }
+    }
     res->t_embd = cur;
 
     // lm_head, followed by output multiplier + tanh softcap (combined pre-scale so ggml_cuda_op_softcap fuses all 4 ops)

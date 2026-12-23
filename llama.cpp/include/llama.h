@@ -1783,6 +1783,91 @@ extern "C" {
             ggml_opt_epoch_callback   callback_train,
             ggml_opt_epoch_callback   callback_eval);
 
+    //
+    // Glimmer-CL: online continual learning
+    //
+
+    struct llama_cl_params {
+        int32_t  n_plastic_layers;        // number of top transformer layers with plastic residual adapters (default: 8)
+        int32_t  rank_layer;              // rank for layers [n_layer-n_plastic .. n_layer-2] (default: 32)
+        int32_t  rank_top_layer;          // rank for layer n_layer-1 (default: 64)
+        int32_t  rank_res_mem;            // rank for final post-output_norm res_mem adapter (default: 128)
+        float    lr;                      // base learning rate (default: 1e-3f)
+        float    surprise_threshold;      // skip token update if surprise < threshold nats (default: 0.5f)
+        float    snr_threshold;           // soft SNR gate threshold (default: 0.25f)
+        float    snr_ramp;                // soft SNR gate ramp width (default: 0.5f)
+        float    anchor_decay;            // pull toward slow consolidated anchor theta_slow (default: 1e-4f)
+        float    consolidate_snr;         // SNR above which theta_slow consolidates (default: 1.5f)
+        float    consolidate_alpha;       // slow anchor consolidation rate (default: 0.05f)
+        float    ema_beta1;               // EMA decay for gradient mean m (default: 0.9f)
+        float    ema_beta2;               // EMA decay for gradient second moment v (default: 0.99f)
+        float    trace_decay_min;         // eligibility trace decay at lowest plastic layer (default: 0.50f)
+        float    trace_decay_max;         // eligibility trace decay at res_mem (default: 0.92f)
+        float    grad_clip;               // per-layer gradient L2 norm clip (default: 1.0f)
+        int32_t  topk_logits;             // top-K logits for sparse exact gradient (default: 64)
+        uint32_t seed;                    // deterministic initialization seed (default: 42)
+        bool     auto_learn;              // observe/learn automatically during llama_decode (default: false)
+        bool     episodic_enabled;        // enable Phase 3 utility-gated episodic memory (default: true)
+        int32_t  max_episodes;            // max episodic entries (default: 8192)
+        int32_t  episodic_proj_dim;       // random projection dim for episodic keys (default: 256)
+        float    episodic_sim_threshold;  // cosine similarity gate (default: 0.82f)
+        float    episodic_scale;          // logit boost scale (default: 2.0f)
+        bool     value_head_enabled;      // enable Phase 4 TD value forecast head (default: true)
+        float    value_lr;                // learning rate for linear value head (default: 1e-2f)
+        bool     profile_neurons;         // enable FFN neuron profiler stats (default: false)
+        bool     mirror_output_weights;   // mirror model.output to CPU for fast row dequant (default: true)
+        bool     enabled;                 // whether adapters are active in forward pass (default: true)
+    };
+
+    struct llama_cl_status {
+        bool     initialized;
+        bool     enabled;
+        bool     auto_learn;
+        bool     episodic_enabled;
+        bool     value_head_enabled;
+        int32_t  n_plastic_layers;
+        int32_t  n_adapters;              // n_plastic_layers + 1 (includes res_mem)
+        uint64_t total_steps;
+        uint64_t total_tokens_seen;
+        uint64_t total_tokens_learned;
+        uint64_t total_tokens_skipped;
+        uint64_t gpu_bytes;
+        uint64_t cpu_bytes;
+        double   mean_surprise;
+        double   last_surprise;
+        double   snr_pass_rate;
+        double   plastic_l2_norm;
+        uint32_t episodic_count;
+        uint64_t episodic_hits;
+        uint64_t episodic_rewards;
+        uint64_t episodic_penalties;
+        float    value_forecast;
+        float    last_td_credit;
+        uint64_t feedback_count;
+    };
+
+    LLAMA_API struct llama_cl_params llama_cl_default_params(void);
+    LLAMA_API bool     llama_cl_init(struct llama_context * ctx, struct llama_cl_params params);
+    LLAMA_API void     llama_cl_free(struct llama_context * ctx);
+    LLAMA_API bool     llama_cl_is_enabled(const struct llama_context * ctx);
+    LLAMA_API void     llama_cl_set_enabled(struct llama_context * ctx, bool enabled);
+    LLAMA_API void     llama_cl_set_auto_learn(struct llama_context * ctx, bool auto_learn);
+    LLAMA_API void     llama_cl_set_episodic_enabled(struct llama_context * ctx, bool enabled);
+    LLAMA_API void     llama_cl_set_lr(struct llama_context * ctx, float lr);
+    LLAMA_API void     llama_cl_set_snr_threshold(struct llama_context * ctx, float snr_threshold);
+    LLAMA_API void     llama_cl_set_surprise_threshold(struct llama_context * ctx, float surprise_threshold);
+    LLAMA_API bool     llama_cl_consolidate(struct llama_context * ctx);
+    LLAMA_API int32_t  llama_cl_learn_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens, float weight_scale);
+    LLAMA_API void     llama_cl_apply_episodic(struct llama_context * ctx, const float * h, float * logits);
+    LLAMA_API void     llama_cl_apply_episodic_last(struct llama_context * ctx, float * logits);
+    LLAMA_API float    llama_cl_feedback(struct llama_context * ctx, float goal_met);
+    LLAMA_API bool     llama_cl_save(const struct llama_context * ctx, const char * dir);
+    LLAMA_API bool     llama_cl_load(struct llama_context * ctx, const char * dir);
+    LLAMA_API bool     llama_cl_reset_plastic(struct llama_context * ctx);
+    LLAMA_API bool     llama_cl_reset_episodic(struct llama_context * ctx);
+    LLAMA_API bool     llama_cl_reset_all(struct llama_context * ctx);
+    LLAMA_API bool     llama_cl_get_status(const struct llama_context * ctx, struct llama_cl_status * status);
+
 #ifdef __cplusplus
 }
 #endif

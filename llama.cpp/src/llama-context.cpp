@@ -5,6 +5,7 @@
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
+#include "llama-continual.h"
 #include "llama-io.h"
 #include "llama-memory.h"
 #include "llama-mmap.h"
@@ -682,6 +683,9 @@ llama_context::~llama_context() {
 
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
+
+    // release Glimmer-CL dedicated device buffer after synchronize()
+    cl_state.reset();
 
     // the children allocate their graphs in the compute buffers of this context, they must be freed first
     GGML_ASSERT(ctx_children.empty());
@@ -2692,6 +2696,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
 
+    // Reserve host scratch for Glimmer-CL activation capture before ubatch loop
+    // Only capture during explicit cl_learn_tokens() calls — never during live inference / speculative decoding.
+    const bool cl_capturing = cl_state && cl_state->enabled && cl_state->in_explicit_learn && cl_state->capture_layer_inps && n_outputs_all > 0;
+    if (cl_capturing) {
+        const size_t n_ad = cl_state->adapters.size();
+        const size_t need = (size_t) n_outputs_all * (size_t) cl_state->n_embd;
+        cl_state->tmp_layer_inps.resize(n_ad);
+        for (size_t k = 0; k < n_ad; ++k) {
+            if (cl_state->tmp_layer_inps[k].size() < need) {
+                cl_state->tmp_layer_inps[k].resize(need);
+            }
+        }
+    }
+
     do {
         const auto & ubatch = mctx->get_ubatch();
 
@@ -2879,6 +2897,37 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
         }
 
+        // extract Glimmer-CL pre-adapter residual activations for online credit assignment
+        if (cl_capturing && n_outputs > 0) {
+            const size_t n_ad = cl_state->adapters.size();
+            const size_t n_e  = (size_t) cl_state->n_embd;
+            for (size_t k = 0; k < n_ad && k < res->t_cl_inp.size(); ++k) {
+                ggml_tensor * t = res->t_cl_inp[k];
+                if (!t) {
+                    continue;
+                }
+                ggml_backend_t backend_cl = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                if (!backend_cl) {
+                    continue;
+                }
+                float * dst_base = cl_state->tmp_layer_inps[k].data() + (size_t) n_outputs_prev * n_e;
+                if (t->ne[1] == (int64_t) n_outputs) {
+                    ggml_backend_tensor_get_async(backend_cl, t, dst_base, 0, (size_t) n_outputs * n_e * sizeof(float));
+                } else if (t->ne[1] == (int64_t) ubatch.n_tokens) {
+                    int64_t out_row = 0;
+                    for (uint32_t i = 0; i < ubatch.n_tokens && out_row < n_outputs; ++i) {
+                        if (n_outputs_all == n_tokens_all || ubatch.output[i] != 0) {
+                            ggml_backend_tensor_get_async(backend_cl, t,
+                                    dst_base + (size_t) out_row * n_e,
+                                    (size_t) i * t->nb[1],
+                                    n_e * sizeof(float));
+                            out_row++;
+                        }
+                    }
+                }
+            }
+        }
+
         n_outputs_prev += n_outputs;
         n_tokens_prev  += ubatch.n_tokens;
     } while (mctx->next());
@@ -2959,6 +3008,87 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    // Glimmer-CL auto_learn hook: observe pending prediction and consecutive output pairs
+    if (cl_capturing && cl_state->params.auto_learn && logits.data && n_outputs > 0) {
+        synchronize();
+        output_reorder();
+
+        const size_t n_ad = cl_state->adapters.size();
+        const size_t n_e  = (size_t) cl_state->n_embd;
+        const size_t n_v  = (size_t) cl_state->n_vocab;
+        bool weight_updated = false;
+        const uint64_t learned_before = cl_state->total_tokens_learned;
+
+        auto & out_ids = balloc->get_out_ids();
+
+        // 1. Resolve pending observation from previous decode call
+        if (cl_state->pending_valid && !batch_inp.tokens.empty()) {
+            const auto & t0 = batch_inp.tokens[0];
+            if (!t0.seq_ids.empty() && *t0.seq_ids.begin() == cl_state->pending_seq &&
+                t0.pos[0] == cl_state->pending_pos + 1 &&
+                t0.id >= 0 && t0.id < (llama_token) n_v) {
+                std::vector<const float *> ptrs(n_ad, nullptr);
+                for (size_t k = 0; k < n_ad; ++k) {
+                    if (k < cl_state->pending_inps.size() && cl_state->pending_inps[k].size() == n_e) {
+                        ptrs[k] = cl_state->pending_inps[k].data();
+                    }
+                }
+                cl_state->observe_step(ptrs.data(), cl_state->pending_logits.data(), t0.id, 1.0f, false);
+                weight_updated = (cl_state->total_tokens_learned > learned_before);
+            }
+            cl_state->pending_valid = false;
+        }
+
+        // 2. Learn internal consecutive output pairs inside this batch
+        for (int64_t j = 0; j + 1 < (int64_t) n_outputs && j + 1 < (int64_t) out_ids.size(); ++j) {
+            const int32_t bi0 = out_ids[j];
+            const int32_t bi1 = out_ids[j + 1];
+            if (bi0 >= 0 && bi1 == bi0 + 1 &&
+                (size_t) bi1 < batch_inp.tokens.size()) {
+                const auto & tb0 = batch_inp.tokens[bi0];
+                const auto & tb1 = batch_inp.tokens[bi1];
+                if (!tb0.seq_ids.empty() && !tb1.seq_ids.empty() &&
+                    *tb0.seq_ids.begin() == *tb1.seq_ids.begin() &&
+                    tb1.pos[0] == tb0.pos[0] + 1 &&
+                    tb1.id >= 0 && tb1.id < (llama_token) n_v) {
+                    std::vector<const float *> ptrs(n_ad, nullptr);
+                    for (size_t k = 0; k < n_ad; ++k) {
+                        ptrs[k] = cl_state->tmp_layer_inps[k].data() + (size_t) j * n_e;
+                    }
+                    const float * lj = logits.data + (size_t) j * n_v;
+                    cl_state->observe_step(ptrs.data(), lj, tb1.id, 1.0f, false);
+                    weight_updated = (cl_state->total_tokens_learned > learned_before);
+                }
+            }
+        }
+
+        // 3. Save last output token as pending observation for the next decode call
+        if (!out_ids.empty()) {
+            const int64_t last_j = (int64_t) n_outputs - 1;
+            const int32_t last_bi = out_ids[last_j];
+            if (last_bi >= 0 && (size_t) last_bi < batch_inp.tokens.size() &&
+                !batch_inp.tokens[last_bi].seq_ids.empty()) {
+                const auto & tl = batch_inp.tokens[last_bi];
+                cl_state->pending_seq = *tl.seq_ids.begin();
+                cl_state->pending_pos = tl.pos[0];
+                cl_state->pending_logits.resize(n_v);
+                std::memcpy(cl_state->pending_logits.data(), logits.data + (size_t) last_j * n_v, n_v * sizeof(float));
+                cl_state->pending_inps.resize(n_ad);
+                for (size_t k = 0; k < n_ad; ++k) {
+                    cl_state->pending_inps[k].resize(n_e);
+                    std::memcpy(cl_state->pending_inps[k].data(),
+                            cl_state->tmp_layer_inps[k].data() + (size_t) last_j * n_e,
+                            n_e * sizeof(float));
+                }
+                cl_state->pending_valid = true;
+            }
+        }
+
+        if (weight_updated) {
+            cl_state->sync_weights_to_device();
+        }
+    }
 
     return 0;
 }
@@ -3280,6 +3410,10 @@ uint32_t llama_context::graph_max_nodes() const {
         res *= 4;
     }
 
+    if (cl_state) {
+        res += 8u * (uint32_t) (cl_state->adapters.size() + 1);
+    }
+
     return res;
 }
 
@@ -3446,6 +3580,9 @@ llm_graph_params llama_context::graph_params(
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
         /*.w_scales    =*/ &model.w_scales,
+        /*.cl_state    =*/ cl_state.get(),
+        /*.cl_enabled  =*/ cl_state ? cl_state->enabled : false,
+        /*.cl_capture  =*/ cl_state ? (cl_state->enabled && cl_state->in_explicit_learn && cl_state->capture_layer_inps) : false,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
@@ -5558,6 +5695,168 @@ int llama_context::encode(const llama_batch & batch_inp) {
 int llama_context::decode(const llama_batch & batch_inp) {
     llama_batch_compat compat(this, batch_inp);
     return decode(*compat.batch_ext);
+}
+
+bool llama_context::cl_init(const llama_cl_params & params) {
+    synchronize();
+    auto state = std::make_unique<llama_continual_state>();
+    if (!state->init(model, params)) {
+        return false;
+    }
+    cl_state = std::move(state);
+    sched_need_reserve = true;
+    return true;
+}
+
+void llama_context::cl_free() {
+    if (!cl_state) {
+        return;
+    }
+    synchronize();
+    cl_state.reset();
+    sched_need_reserve = true;
+}
+
+int32_t llama_context::cl_learn_tokens(const llama_token * tokens, int32_t n_tokens, float weight_scale) {
+    if (!cl_state || !tokens || n_tokens < 2) {
+        return 0;
+    }
+
+    synchronize();
+
+    // RAII guard: enable explicit capture and temporarily hide backend samplers
+    // so multi-output raw logits are always available for causal CL replay.
+    struct cl_learn_guard {
+        llama_continual_state * cl;
+        std::map<llama_seq_id, llama_sampler *> & ctx_samplers;
+        std::map<llama_seq_id, llama_sampler *>   saved_samplers;
+        bool prev_enabled;
+        bool prev_auto_learn;
+        bool prev_capture;
+        bool prev_explicit;
+        bool prev_pending;
+
+        cl_learn_guard(llama_continual_state * cl, std::map<llama_seq_id, llama_sampler *> & samplers)
+            : cl(cl),
+              ctx_samplers(samplers),
+              prev_enabled(cl->enabled),
+              prev_auto_learn(cl->params.auto_learn),
+              prev_capture(cl->capture_layer_inps),
+              prev_explicit(cl->in_explicit_learn),
+              prev_pending(cl->pending_valid) {
+            saved_samplers.swap(ctx_samplers);
+            cl->enabled            = true;
+            cl->params.auto_learn  = false;
+            cl->capture_layer_inps = true;
+            cl->in_explicit_learn  = true;
+            cl->pending_valid      = false;
+        }
+
+        ~cl_learn_guard() {
+            ctx_samplers.swap(saved_samplers);
+            cl->enabled            = prev_enabled;
+            cl->params.auto_learn  = prev_auto_learn;
+            cl->capture_layer_inps = prev_capture;
+            cl->in_explicit_learn  = prev_explicit;
+            cl->pending_valid      = prev_pending;
+        }
+    } guard(cl_state.get(), sampling.samplers);
+
+    const int32_t chunk_cap = std::max<int32_t>(1, std::min<int32_t>({(int32_t) cparams.n_ubatch, (int32_t) cparams.n_outputs_max, 32}));
+    const size_t n_ad = cl_state->adapters.size();
+    const size_t n_e  = (size_t) cl_state->n_embd;
+    const size_t n_v  = (size_t) cl_state->n_vocab;
+    const uint64_t learned_before = cl_state->total_tokens_learned;
+
+    // Clear sequence 0 KV cache for clean causal replay
+    if (memory) {
+        memory->seq_rm(0, -1, -1);
+    }
+
+    std::vector<float> prev_logits;
+    std::vector<std::vector<float>> prev_inps(n_ad);
+    bool have_prev = false;
+
+    llama_seq_id seq0 = 0;
+    std::vector<llama_token>  b_tok(chunk_cap);
+    std::vector<llama_pos>    b_pos(chunk_cap);
+    std::vector<int32_t>      b_nseq(chunk_cap, 1);
+    std::vector<llama_seq_id *> b_seq(chunk_cap, &seq0);
+    std::vector<int8_t>       b_log(chunk_cap, 1);
+    std::vector<const float *> ptrs(n_ad, nullptr);
+
+    for (int32_t start = 0; start < n_tokens; start += chunk_cap) {
+        const int32_t len = std::min<int32_t>(chunk_cap, n_tokens - start);
+        for (int32_t i = 0; i < len; ++i) {
+            b_tok[i] = tokens[start + i];
+            b_pos[i] = start + i;
+            b_nseq[i] = 1;
+            b_seq[i] = &seq0;
+            b_log[i] = 1;
+        }
+
+        llama_batch batch = {};
+        batch.n_tokens = len;
+        batch.token    = b_tok.data();
+        batch.embd     = nullptr;
+        batch.pos      = b_pos.data();
+        batch.n_seq_id = b_nseq.data();
+        batch.seq_id   = b_seq.data();
+        batch.logits   = b_log.data();
+
+        const int ret = decode(batch);
+        if (ret != 0) {
+            LLAMA_LOG_ERROR("%s: decode failed at start=%d len=%d ret=%d\n", __func__, start, len, ret);
+            break;
+        }
+        synchronize();
+        output_reorder();
+
+        if (!logits.data) {
+            LLAMA_LOG_ERROR("%s: logits buffer unavailable\n", __func__);
+            break;
+        }
+
+        const uint64_t chunk_learned_before = cl_state->total_tokens_learned;
+
+        // Cross-chunk prediction: last token of previous chunk predicts tokens[start]
+        if (have_prev) {
+            for (size_t k = 0; k < n_ad; ++k) {
+                ptrs[k] = prev_inps[k].data();
+            }
+            cl_state->observe_step(ptrs.data(), prev_logits.data(), tokens[start], weight_scale, false);
+        }
+
+        // Intra-chunk predictions: position i predicts tokens[start + i + 1]
+        for (int32_t i = 0; i + 1 < len; ++i) {
+            for (size_t k = 0; k < n_ad; ++k) {
+                ptrs[k] = cl_state->tmp_layer_inps[k].data() + (size_t) i * n_e;
+            }
+            const float * li = logits.data + (size_t) i * n_v;
+            cl_state->observe_step(ptrs.data(), li, tokens[start + i + 1], weight_scale, false);
+        }
+
+        // Save last token state for next chunk
+        if (start + len < n_tokens) {
+            prev_logits.resize(n_v);
+            std::memcpy(prev_logits.data(), logits.data + (size_t) (len - 1) * n_v, n_v * sizeof(float));
+            for (size_t k = 0; k < n_ad; ++k) {
+                prev_inps[k].resize(n_e);
+                std::memcpy(prev_inps[k].data(),
+                        cl_state->tmp_layer_inps[k].data() + (size_t) (len - 1) * n_e,
+                        n_e * sizeof(float));
+            }
+            have_prev = true;
+        } else {
+            have_prev = false;
+        }
+
+        if (cl_state->total_tokens_learned > chunk_learned_before) {
+            cl_state->sync_weights_to_device();
+        }
+    }
+
+    return (int32_t) (cl_state->total_tokens_learned - learned_before);
 }
 
 ///

@@ -240,6 +240,13 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // LoRA adapters hotswap
     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
+    // Glimmer-CL continual learning
+    ctx_http.get ("/cl/status",                ex_wrapper(routes.get_cl_status));
+    ctx_http.post("/cl/config",                ex_wrapper(routes.post_cl_config));
+    ctx_http.post("/cl/feedback",              ex_wrapper(routes.post_cl_feedback));
+    ctx_http.post("/cl/reset",                 ex_wrapper(routes.post_cl_reset));
+    ctx_http.post("/cl/checkpoint",            ex_wrapper(routes.post_cl_checkpoint));
+    ctx_http.post("/cl/learn",                 ex_wrapper(routes.post_cl_learn));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
@@ -626,6 +633,12 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_responses_tok_oai      = models_routes->proxy_post;
     routes.get_lora_adapters           = models_routes->proxy_get;
     routes.post_lora_adapters          = models_routes->proxy_post;
+    routes.get_cl_status               = models_routes->proxy_get;
+    routes.post_cl_config              = models_routes->proxy_post;
+    routes.post_cl_feedback            = models_routes->proxy_post;
+    routes.post_cl_reset               = models_routes->proxy_post;
+    routes.post_cl_checkpoint          = models_routes->proxy_post;
+    routes.post_cl_learn               = models_routes->proxy_post;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
 

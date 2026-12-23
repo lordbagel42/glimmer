@@ -570,6 +570,14 @@ struct common_params {
     bool lora_init_without_apply = false; // only load lora to memory, but do not apply it to ctx (user can manually apply lora later using llama_adapter_lora_apply)
     std::vector<common_adapter_lora_info> lora_adapters; // lora adapter path with user defined scale
 
+    // Glimmer-CL online continual learning
+    std::string cl_dir                = "";    // directory for continual learning state (empty = disabled)
+    bool        cl_auto_learn         = true;  // learn automatically during decode when cl_dir is set
+    bool        cl_episodic           = true;  // enable episodic memory when cl_dir is set
+    float       cl_lr                 = 2e-5f;   // base learning rate
+    float       cl_snr_threshold      = 0.55f;   // soft SNR gate threshold
+    float       cl_surprise_threshold = 0.5f;  // minimum surprise (nats) to trigger update
+
     std::vector<common_control_vector_load_info> control_vectors; // control vector with user defined scale
 
     int32_t verbosity                  = 3;  // LOG_LEVEL_INFO

@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+struct llama_continual_state;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -224,6 +225,13 @@ struct llama_context {
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
 
+    // Glimmer-CL online continual learning
+    bool cl_init(const llama_cl_params & params);
+    void cl_free();
+    void cl_mark_need_reserve() { sched_need_reserve = true; }
+    llama_continual_state * get_cl_state() const { return cl_state.get(); }
+    int32_t cl_learn_tokens(const llama_token * tokens, int32_t n_tokens, float weight_scale);
+
     //
     // training
     //
@@ -372,6 +380,7 @@ private:
     llama_memory_ptr memory;
     llama_memory_params params_mem = {}; // kept to recreate the memory if auto flash attention resolves to disabled
     llama_moe_cache_ptr moe_cache;
+    std::unique_ptr<llama_continual_state> cl_state;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
