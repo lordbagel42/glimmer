@@ -90,8 +90,10 @@ public:
 
         used.clear();
         seq_pos_unsorted.reset();
+        aliases.clear();
 
         for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            seq_alias[s] = {};
             seq_pos[s].clear();
             std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
         }
@@ -182,7 +184,7 @@ public:
 
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
-            res.seq[j] = seq[idx];
+            res.seq[j] = seq_get_all(idx);
 
             assert(shift[idx] == 0);
         }
@@ -201,7 +203,7 @@ public:
 
             res.pos[j] = pos[idx];
             res.ext[j] = ext[idx];
-            res.seq[j] = seq[idx];
+            res.seq[j] = seq_get_all(idx);
 
             assert(shift[idx] == 0);
         }
@@ -233,6 +235,7 @@ public:
             seq[idx] = other.seq[j];
 
             if (pos[idx] != -1) {
+                seq_unalias_cell(idx);
                 seq_pos_add(i + j);
             }
 
@@ -264,6 +267,7 @@ public:
             seq[idx] = other.seq[j];
 
             if (pos[idx] != -1) {
+                seq_unalias_cell(idx);
                 seq_pos_add(idx);
             }
 
@@ -294,11 +298,31 @@ public:
 
         uint32_t res = size();
 
+        if (p1 <= p0) {
+            return res;
+        }
+
+        // remove the cells of the source, the source keeps them
+        if (auto & al = seq_alias[seq_id]; al.src >= 0) {
+            if (p0 <= al.beg && p1 >= al.end) {
+                seq_alias_drop(seq_id);
+            } else if (p0 <= al.beg) {
+                al.beg = std::max(al.beg, p1);
+            } else if (p1 >= al.end) {
+                al.end = std::min(al.end, p0);
+            } else {
+                seq_materialize(seq_id);
+            }
+        }
+
+        // the aliases of this sequence keep the cells
+        seq_materialize_aliases_of(seq_id, p0, p1);
+
         auto & sp   = seq_pos[seq_id];
         auto & bits = seq_bits[seq_id];
 
         const auto beg = seq_pos_lower_bound(seq_id, p0);
-        const auto end = p1 > p0 ? seq_pos_lower_bound(seq_id, p1) : beg;
+        const auto end = seq_pos_lower_bound(seq_id, p1);
 
         for (auto it = beg; it != end; ++it) {
             const uint32_t i = it->second;
@@ -329,6 +353,11 @@ public:
         assert(seq_id_dst >= 0 && seq_id_dst < LLAMA_MAX_SEQ);
         assert(seq_id_src != seq_id_dst);
 
+        // an alias has a single source, and the source is not an alias
+        if (const auto & al = seq_alias[seq_id_src]; al.src >= 0 && p0 < al.end && p1 > al.beg) {
+            seq_materialize(seq_id_src);
+        }
+
         const auto beg = seq_pos_lower_bound(seq_id_src, p0);
         const auto end = p1 > p0 ? seq_pos_lower_bound(seq_id_src, p1) : beg;
 
@@ -336,33 +365,31 @@ public:
             return;
         }
 
-        if (!seq_pos[seq_id_dst].empty()) {
-            for (auto it = beg; it != end; ++it) {
-                if (!seq[it->second].test(seq_id_dst)) {
-                    seq_add(it->second, seq_id_dst);
-                }
-            }
+        if (seq_alias[seq_id_src].src < 0 && seq_alias[seq_id_dst].src < 0 && seq_pos[seq_id_dst].empty()) {
+            // the speculative tree copies the whole prompt to each branch every round, so refer to the source
+            seq_materialize_aliases_of(seq_id_dst, 0, std::numeric_limits<llama_pos>::max());
+
+            seq_alias[seq_id_dst] = { seq_id_src, beg->first, std::prev(end)->first + 1 };
+            aliases.push_back(seq_id_dst);
 
             return;
         }
 
-        // the order of the source is kept, no need to insert the cells one by one
-        seq_pos[seq_id_dst].assign(beg, end);
+        // seq_add() can sort or convert the cells of the source
+        const std::vector<std::pair<llama_pos, uint32_t>> src(beg, end);
 
-        auto & bits = seq_bits[seq_id_dst];
-        bits.resize((pos.size() + 63) / 64, 0);
-
-        for (auto it = beg; it != end; ++it) {
-            const uint32_t i = it->second;
-
-            seq[i].set(seq_id_dst);
-            bits[i / 64] |= 1ull << (i % 64);
+        for (const auto & [_, i] : src) {
+            if (!seq_has(i, seq_id_dst)) {
+                seq_add(i, seq_id_dst);
+            }
         }
     }
 
     // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
+
+        seq_materialize_all();
 
         if (seq[i].test(seq_id)) {
             seq_pos_rm(i);
@@ -397,14 +424,22 @@ public:
         assert(i < pos.size());
         assert(pos[i] != -1);
 
-        return seq[i].count();
+        return seq_get_all(i).count();
     }
 
     // the full set of sequences this cell is visible to
-    const seq_set_t & seq_get_all(uint32_t i) const {
+    seq_set_t seq_get_all(uint32_t i) const {
         assert(i < pos.size());
 
-        return seq[i];
+        seq_set_t res = seq[i];
+
+        for (const llama_seq_id s : aliases) {
+            if (seq_alias_has(s, i)) {
+                res.set(s);
+            }
+        }
+
+        return res;
     }
 
     // check if the cell contains seq_id
@@ -412,7 +447,7 @@ public:
         assert(i < pos.size());
         assert(seq_id >= 0);
 
-        return seq[i].test(seq_id);
+        return seq[i].test(seq_id) || (seq_alias[seq_id].src >= 0 && seq_alias_has(seq_id, i));
     }
 
     // the (pos, cell) pairs of sequence seq_id, ordered by position
@@ -420,12 +455,9 @@ public:
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
 
-        if (seq_pos_unsorted.test(seq_id)) {
-            std::sort(seq_pos[seq_id].begin(), seq_pos[seq_id].end());
-            seq_pos_unsorted.reset(seq_id);
-        }
+        seq_materialize(seq_id);
 
-        return seq_pos[seq_id];
+        return seq_pos_sorted(seq_id);
     }
 
     // the token of the cell of sequence seq_id at the largest position <= p
@@ -450,7 +482,9 @@ public:
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
         assert(pos[i] != -1);
-        assert(!seq[i].test(seq_id));
+        assert(!seq_has(i, seq_id));
+
+        seq_materialize_aliases_of(seq_id, pos[i], pos[i] + 1);
 
         seq[i].set(seq_id);
         seq_pos_inc(seq_id, i, true);
@@ -475,8 +509,17 @@ public:
         if (slice.seq_ids.size() == 1) {
             const llama_seq_id seq_id = slice.seq_ids.front();
 
+            seq_materialize(seq_id);
+
             return std::distance(seq_pos_lower_bound(seq_id, slice.p_min), seq_pos[seq_id].cend());
         }
+
+        if (llama_seq_id src; get_alias_src(slice, src)) {
+            return std::distance(seq_pos_lower_bound(src, slice.p_min), seq_pos[src].cend()) +
+                   get_alias_cells(slice, src).size();
+        }
+
+        seq_materialize_slice(slice);
 
         // the branches of a speculative tree share the cells of the prompt, count each cell once
         uint32_t res = 0;
@@ -493,6 +536,7 @@ public:
     }
 
     // list cells in position order for a single sequence, in cell order for a union of sequences
+    // the cells of a sequence and its aliases: the cells of the sequence in position order, then the other cells of the aliases
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped
     LLAMA_ATTRIBUTE_NOINLINE
@@ -544,6 +588,25 @@ public:
                 continue;
             }
 
+            if (llama_seq_id src; get_alias_src(slices[s], src)) {
+                const auto own = get_alias_cells(slices[s], src);
+
+                auto it = seq_pos_lower_bound(src, pm);
+                GGML_ASSERT(std::distance(it, seq_pos[src].cend()) + (int64_t) own.size() <= n_per_seq);
+
+                for (; it != seq_pos[src].cend(); ++it) {
+                    *dst++ = it->second;
+                }
+                for (const auto & [_, i] : own) {
+                    *dst++ = i;
+                }
+
+                std::fill(dst, end, -1);
+                continue;
+            }
+
+            seq_materialize_slice(slices[s]);
+
             for (uint32_t w = 0; w < n_words; ++w) {
                 for (uint64_t b = get_seq_word(slices[s], w); b != 0; b &= b - 1) {
                     const int32_t i = 64*w + ctz64(b);
@@ -564,11 +627,19 @@ public:
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
 
-        if (seq_pos[seq_id].empty()) {
-            return -1;
+        const auto & sp = seq_pos_sorted(seq_id);
+
+        llama_pos res = sp.empty() ? -1 : sp.front().first;
+
+        if (const auto & al = seq_alias[seq_id]; al.src >= 0) {
+            const auto it = seq_pos_lower_bound(al.src, al.beg);
+
+            if (it != seq_pos[al.src].cend() && it->first < al.end) {
+                res = res < 0 ? it->first : std::min(res, it->first);
+            }
         }
 
-        return seq_pos_get(seq_id).front().first;
+        return res;
     }
 
     // the maximum position of sequence seq_id currently present in any of the cells
@@ -577,11 +648,23 @@ public:
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
 
-        if (seq_pos[seq_id].empty()) {
-            return -1;
+        const auto & sp = seq_pos_sorted(seq_id);
+
+        llama_pos res = sp.empty() ? -1 : sp.back().first;
+
+        if (const auto & al = seq_alias[seq_id]; al.src >= 0) {
+            const auto & src = seq_pos_sorted(al.src);
+
+            // find_slot() asks for this often, and the source mostly has no cells after the range
+            const auto it =
+                !src.empty() && src.back().first < al.end ? src.cend() : seq_pos_lower_bound(al.src, al.end);
+
+            if (it != src.cbegin() && std::prev(it)->first >= al.beg) {
+                res = std::max(res, std::prev(it)->first);
+            }
         }
 
-        return seq_pos_get(seq_id).back().first;
+        return res;
     }
 
     // note: call only if the cell is not empty
@@ -639,6 +722,7 @@ public:
         assert(i < pos.size());
         assert(pos[i] != -1);
 
+        seq_materialize_all();
         seq_pos_rm(i);
 
         pos[i]   += d;
@@ -670,6 +754,7 @@ public:
 
         const llama_pos p_old = pos[i];
 
+        seq_materialize_all();
         seq_pos_rm(i);
 
         pos[i]   /= d;
@@ -708,8 +793,8 @@ private:
     //
     std::vector<llama_pos> shift;
 
-    // the bitset seq[i] tells us which sequences are currently occupying the i-th cell
-    std::vector<seq_set_t> seq;
+    // the bitset seq[i] tells us which sequences are currently occupying the i-th cell, except the aliases (see seq_alias)
+    mutable std::vector<seq_set_t> seq;
 
     // the sorted array seq_pos[s] holds one (pos, cell) pair per cell that carries sequence s, ordered by position
     // this way seq_pos[s].front() and seq_pos[s].back() give us the min/max positions currently in the cache
@@ -727,11 +812,161 @@ private:
 
     // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
     // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
-    std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
+    mutable std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
+
+    // a sequence can be an alias: it also has the cells of sequence src at positions in [beg, end)
+    // these cells are not in seq, seq_pos and seq_bits of the alias, so copying a sequence does not visit its cells
+    // the source is never an alias. an operation that would change the cells of the range for only one of the two
+    // sequences converts the alias to ordinary cells first
+    struct alias {
+        llama_seq_id src = -1;
+
+        llama_pos beg = 0;
+        llama_pos end = 0;
+    };
+
+    mutable alias                     seq_alias[LLAMA_MAX_SEQ];
+    mutable std::vector<llama_seq_id> aliases;  // the sequences with seq_alias[s].src >= 0
+
+    // check if alias s has cell i through its source
+    bool seq_alias_has(llama_seq_id s, uint32_t i) const {
+        const auto & al = seq_alias[s];
+
+        return pos[i] >= al.beg && pos[i] < al.end && seq[i].test(al.src);
+    }
+
+    void seq_alias_drop(llama_seq_id s) const {
+        seq_alias[s] = {};
+        aliases.erase(std::find(aliases.begin(), aliases.end(), s));
+    }
+
+    // convert an alias to ordinary cells
+    void seq_materialize(llama_seq_id s) const {
+        const alias al = seq_alias[s];
+        if (al.src < 0) {
+            return;
+        }
+
+        const auto beg = seq_pos_lower_bound(al.src, al.beg);
+        const auto end = seq_pos_lower_bound(al.src, al.end);
+
+        seq_alias_drop(s);
+
+        auto & bits = seq_bits[s];
+        bits.resize((pos.size() + 63) / 64, 0);
+
+        for (auto it = beg; it != end; ++it) {
+            const uint32_t i = it->second;
+
+            seq[i].set(s);
+            bits[i / 64] |= 1ull << (i % 64);
+        }
+
+        seq_pos_sorted(s);
+
+        auto &     sp = seq_pos[s];
+        const auto n  = sp.size();
+
+        sp.insert(sp.end(), beg, end);
+        std::inplace_merge(sp.begin(), sp.begin() + n, sp.end());
+    }
+
+    void seq_materialize_all() const {
+        while (!aliases.empty()) {
+            seq_materialize(aliases.back());
+        }
+    }
+
+    // convert the aliases of sequence src that have positions in [p0, p1)
+    void seq_materialize_aliases_of(llama_seq_id src, llama_pos p0, llama_pos p1) const {
+        for (size_t k = aliases.size(); k-- > 0;) {
+            const llama_seq_id s  = aliases[k];
+            const auto &       al = seq_alias[s];
+
+            if (al.src == src && al.beg < p1 && al.end > p0) {
+                seq_materialize(s);
+            }
+        }
+    }
+
+    // seq[i] lists all sequences of the cell - remove the ones that have it through their source
+    void seq_unalias_cell(uint32_t i) {
+        const seq_set_t all = seq[i];
+
+        for (size_t k = aliases.size(); k-- > 0;) {
+            const llama_seq_id s = aliases[k];
+
+            if (!all.test(seq_alias[s].src) || pos[i] < seq_alias[s].beg || pos[i] >= seq_alias[s].end) {
+                continue;
+            }
+
+            if (all.test(s)) {
+                seq[i].reset(s);
+            } else {
+                seq_materialize(s);
+            }
+        }
+    }
+
+    // check if the slice is a sequence together with its aliases, f.ex. a slot and the branches of its speculative tree
+    bool get_alias_src(const llama_kv_rows_slice & slice, llama_seq_id & src) const {
+        src = -1;
+
+        for (const llama_seq_id s : slice.seq_ids) {
+            const llama_seq_id cur = seq_alias[s].src >= 0 ? seq_alias[s].src : s;
+            if (src >= 0 && src != cur) {
+                return false;
+            }
+            src = cur;
+        }
+
+        return std::find(slice.seq_ids.begin(), slice.seq_ids.end(), src) != slice.seq_ids.end();
+    }
+
+    // word operations over a slice see the cells of an alias only if its source is in the slice too
+    void seq_materialize_slice(const llama_kv_rows_slice & slice) const {
+        for (const llama_seq_id s : slice.seq_ids) {
+            if (std::find(slice.seq_ids.begin(), slice.seq_ids.end(), seq_alias[s].src) == slice.seq_ids.end()) {
+                seq_materialize(s);
+            }
+        }
+    }
+
+    // the cells of the slice that sequence src does not have, in position order
+    std::vector<std::pair<llama_pos, uint32_t>> get_alias_cells(const llama_kv_rows_slice & slice,
+                                                                llama_seq_id                src) const {
+        std::vector<std::pair<llama_pos, uint32_t>> res;
+
+        for (const llama_seq_id s : slice.seq_ids) {
+            if (s == src) {
+                continue;
+            }
+            for (auto it = seq_pos_lower_bound(s, slice.p_min); it != seq_pos[s].cend(); ++it) {
+                if (!seq[it->second].test(src)) {
+                    res.push_back(*it);
+                }
+            }
+        }
+
+        std::sort(res.begin(), res.end());
+        res.erase(std::unique(res.begin(), res.end()), res.end());
+
+        return res;
+    }
+
+    // the cells of sequence s ordered by position, without the cells that it has through its source
+    const std::vector<std::pair<llama_pos, uint32_t>> & seq_pos_sorted(llama_seq_id s) const {
+        if (seq_pos_unsorted.test(s)) {
+            std::sort(seq_pos[s].begin(), seq_pos[s].end());
+            seq_pos_unsorted.reset(s);
+        }
+
+        return seq_pos[s];
+    }
 
     // first cell of sequence s at a position >= p
     std::vector<std::pair<llama_pos, uint32_t>>::const_iterator seq_pos_lower_bound(llama_seq_id s, llama_pos p) const {
-        const auto & sp = seq_pos_get(s);
+        const auto & sp = seq_pos_sorted(s);
 
         return std::lower_bound(sp.begin(), sp.end(), std::make_pair(p, uint32_t(0)));
     }
@@ -753,7 +988,7 @@ private:
     // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
-        const auto & sp = seq_pos_get(s);
+        const auto & sp = seq_pos_sorted(s);
 
         const auto it = std::lower_bound(sp.begin(), sp.end(), std::make_pair(pos[i], i));
         assert(it != sp.end() && it->first == pos[i] && it->second == i);
@@ -773,7 +1008,7 @@ private:
             sp.push_back(pc);
             seq_pos_unsorted.set(s);
         } else {
-            seq_pos_get(s);  // sort the deferred cells first
+            seq_pos_sorted(s);  // sort the deferred cells first
             sp.insert(std::lower_bound(sp.begin(), sp.end(), pc), pc);
         }
 

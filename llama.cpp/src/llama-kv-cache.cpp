@@ -1208,7 +1208,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     // note: we want to preserve the invariant that all positions between [pos_min, pos_max] for each sequence
     //       will be present in the cache. so we have to purge any position which is less than those we would overwrite
     //       ref: https://github.com/ggml-org/llama.cpp/pull/13746#issuecomment-2916057092
-    for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+    // the branches of a speculative tree have the highest ids - purge them before the sequence that they refer to
+    for (uint32_t s = LLAMA_MAX_SEQ; s-- > 0;) {
         if (seq_pos_max_rm[s] == -1) {
             continue;
         }
