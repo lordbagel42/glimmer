@@ -23,9 +23,10 @@ static uint32_t qsa_pad_new(uint32_t n) {
     return res;
 }
 
-// a decode has one list per token, a prompt shares one list per 8 tokens, the query tile of the flash attention kernels
+// the tokens of a small ubatch (a decode with drafts) share one list, their picks and recent cells are mostly the same. a prompt has one list per
+// 8 tokens, the query tile of the flash attention kernels
 static uint32_t qsa_n_group(const llama_ubatch & ubatch) {
-    return ubatch.n_tokens <= 8 * ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+    return ubatch.n_tokens <= 32 ? ubatch.n_tokens : 8;
 }
 
 bool llama_kv_qsa::is_enabled(const llama_hparams & hparams) {
