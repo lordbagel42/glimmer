@@ -27,6 +27,19 @@ test "an empty setting means the default, but an empty DRAFT_LEARN turns learnin
     }
 }
 
+test "QSA_HEADS loads the heads first and the model as their shard" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        assert !plan_launch("/g")?.args.contains("--shard")
+        std.sys.Env.Test.set("QSA_HEADS", "models/heads.gguf")
+        std.sys.Env.Test.set("MODEL", "models/m.gguf")
+        let launch = plan_launch("/g")?
+        assert has_pair(launch.args, "--model", "models/heads.gguf")
+        assert has_pair(launch.args, "--shard", "models/m.gguf")
+        assert launch.files.contains("models/heads.gguf")
+        assert launch.env.contains("GLIMMER_QSA_TOPK=4096")
+    }
+}
+
 test "GPU vision starts without the drafter" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("VISION", "gpu")

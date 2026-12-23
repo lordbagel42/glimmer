@@ -58,6 +58,13 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
     let vision = setting("VISION", "cpu")
     let model = setting("MODEL", "models/Muse-Glimmer-1.5-30B-Uncensored-IQ2_S-fd15-imat-fused.gguf")
     let files: Vec<str> = [SERVER, model.clone()]
+    // The KVQSA heads turn on sparse attention. Their file has the metadata, so it comes first and MODEL is its
+    // second shard. An empty QSA_HEADS keeps full attention.
+    let heads = std.sys.Env.var("QSA_HEADS") ?? ""
+    let model_args: Vec<str> = if heads.is_empty() { ["--model", model] } else {
+        files.push(heads.clone())
+        ["--model", heads.clone(), "--shard", model]
+    }
 
     let vision_args: Vec<str> = []
     let projector = match vision {
@@ -102,8 +109,13 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
         "DFLASH2_TREE_NODES_4=${setting("DFLASH2_TREE_NODES_4", "4")}",
     ]
     env.append_move(prose_env(prose)?)
+    if !heads.is_empty() {
+        env.push("GLIMMER_QSA_TOPK=${setting("GLIMMER_QSA_TOPK", "4096")}")
+        env.push("GLIMMER_QSA_PIN_RECENT=${setting("GLIMMER_QSA_PIN_RECENT", "12288")}")
+    }
 
-    let args: Vec<str> = ["--fit", "off", "--model", model, "-ot", "token_embd.weight=CPU"]
+    let args: Vec<str> = ["--fit", "off", "-ot", "token_embd.weight=CPU"]
+    args.append_move(move model_args)
     args.append_move(move vision_args)
     args.append_move(move draft_args)
     args.append_move([
