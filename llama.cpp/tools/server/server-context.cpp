@@ -463,7 +463,14 @@ struct server_slot {
         prompt.clear();
 
         shares_cells = false;
+
+        cl_prompt_tokens              = 0;
+        cl_last_learned_prompt_tokens = 0;
     }
+
+    // Glimmer-CL prompt boundary tracking: learn ONLY ground-truth prompt/user/tool tokens
+    size_t cl_prompt_tokens              = 0;
+    size_t cl_last_learned_prompt_tokens = 0;
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
@@ -535,6 +542,7 @@ struct server_slot {
         n_tokens_donor = 0;
         n_tokens_split = -1;
         n_tokens_branch = -1;
+        cl_prompt_tokens = 0;
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -1022,6 +1030,8 @@ struct server_slot {
 
         shares_cells       = true;
         other.shares_cells = true;
+        other.cl_prompt_tokens = 0;
+        other.cl_last_learned_prompt_tokens = std::min(cl_last_learned_prompt_tokens, (size_t) other.prompt.n_tokens());
     }
 
     void copy_state_to(server_slot & other) const {
@@ -1354,6 +1364,35 @@ private:
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
+
+    // Glimmer-CL v2: ring buffer of last 16 learned turns for request-linked feedback
+    struct cl_turn_record {
+        uint64_t     id = 0;
+        llama_tokens tokens;
+    };
+    static constexpr size_t CL_TURN_RING_SIZE = 16;
+    std::deque<cl_turn_record> cl_turn_ring;
+    uint64_t cl_next_request_id = 1;
+    uint64_t cl_last_request_id = 0;
+
+    uint64_t record_cl_turn(const llama_tokens & tokens) {
+        const uint64_t req_id = cl_next_request_id++;
+        cl_turn_ring.push_back(cl_turn_record{ req_id, tokens });
+        while (cl_turn_ring.size() > CL_TURN_RING_SIZE) {
+            cl_turn_ring.pop_front();
+        }
+        cl_last_request_id = req_id;
+        return req_id;
+    }
+
+    const cl_turn_record * find_cl_turn(uint64_t req_id) const {
+        for (const auto & rec : cl_turn_ring) {
+            if (rec.id == req_id) {
+                return &rec;
+            }
+        }
+        return nullptr;
+    }
 
     // keeps the prompts for the next start, the idle slots included
     void flush_prompt_cache() {
@@ -3493,11 +3532,13 @@ private:
             {"snr_pass_rate",        st.snr_pass_rate},
             {"plastic_l2_norm",      st.plastic_l2_norm},
             {"episodic_count",       st.episodic_count},
+            {"episodic_gpu_count",   st.episodic_gpu_count},
             {"episodic_hits",        st.episodic_hits},
             {"value_forecast",       st.value_forecast},
             {"last_td_credit",       st.last_td_credit},
             {"auto_learn",           st.auto_learn},
             {"episodic_enabled",     st.episodic_enabled},
+            {"last_request_id",      cl_last_request_id},
         };
     }
 
@@ -3518,61 +3559,106 @@ private:
         return llama_cl_get_status(ctx_tgt, &st) && st.initialized && st.enabled && st.auto_learn;
     }
 
-    // Runs llama_cl_learn_tokens safely on seq_id = 0 while preserving slot 0's KV state.
-    // Caller must ensure all_slots_idle() is true.
-    int32_t cl_learn_tokens_safe(const llama_tokens & tokens, int passes, float weight_scale) {
+    // Runs llama_cl_learn_tokens_seq on an empty slot (zero KV snapshot!), or the smallest cached slot.
+    // For auto_learn, skips if even the smallest cached slot exceeds 4096 tokens.
+    // Caller must ensure all_slots_idle() is true. Returns -1 when skipped to protect KV cache.
+    int32_t cl_learn_tokens_safe(const llama_tokens & tokens, int passes, float weight_scale, bool is_auto_learn = false) {
         if (!ctx_tgt || tokens.size() < 2 || passes < 1) {
             return 0;
         }
 
-        server_slot * slot0 = get_slot_by_id(0);
-        std::vector<uint8_t> saved_seq0;
-        const bool had_prompt0 = slot0 && slot0->prompt.n_tokens() > 0;
-        if (had_prompt0 && !slot0->shares_cells) {
-            const size_t sz = llama_state_seq_get_size_ext(ctx_tgt, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
-            if (sz > 0) {
-                saved_seq0.resize(sz);
-                const size_t got = llama_state_seq_get_data_ext(ctx_tgt, saved_seq0.data(), sz, 0, LLAMA_STATE_SEQ_FLAGS_NONE);
-                if (got != sz) {
-                    SRV_WRN("Glimmer-CL failed to snapshot seq 0 KV state (%zu/%zu bytes); will clear slot 0 cache\n", got, sz);
-                    saved_seq0.clear();
-                }
+        server_slot * target_slot = nullptr;
+        bool target_was_empty = false;
+
+        // First pass: prefer any completely empty idle slot (zero eviction, zero snapshot!)
+        for (auto & slot : slots) {
+            if (!slot.is_processing() && slot.prompt.tokens.empty()) {
+                target_slot = &slot;
+                target_was_empty = true;
+                break;
             }
         }
 
+        // Second pass: pick the slot with the smallest cached prompt (preferring non-shared slots)
+        if (!target_slot) {
+            for (int pass = 0; pass < 2 && !target_slot; ++pass) {
+                for (auto & slot : slots) {
+                    if (slot.is_processing()) {
+                        continue;
+                    }
+                    if (pass == 0 && slot.shares_cells) {
+                        continue;
+                    }
+                    if (!target_slot || slot.prompt.tokens.size() < target_slot->prompt.tokens.size()) {
+                        target_slot = &slot;
+                    }
+                }
+            }
+            if (!target_slot) {
+                return -1;
+            }
+            if (is_auto_learn && target_slot->prompt.tokens.size() > 4096) {
+                SRV_DBG("Glimmer-CL auto_learn skipped: smallest cached slot %d has %zu tokens (> 4096)\n",
+                        target_slot->id, target_slot->prompt.tokens.size());
+                return -1;
+            }
+        }
+
+        const llama_seq_id seq_id = target_slot->id;
         int32_t total_learned = 0;
         for (int p = 0; p < passes; ++p) {
-            total_learned += llama_cl_learn_tokens(ctx_tgt, tokens.data(), (int32_t) tokens.size(), weight_scale);
+            total_learned += llama_cl_learn_tokens_seq(ctx_tgt, tokens.data(), (int32_t) tokens.size(), weight_scale, seq_id);
         }
 
         if (auto * mem = llama_get_memory(ctx_tgt)) {
-            llama_memory_seq_rm(mem, 0, -1, -1);
+            llama_memory_seq_rm(mem, seq_id, -1, -1);
         }
-
-        if (!saved_seq0.empty()) {
-            const size_t put = llama_state_seq_set_data_ext(ctx_tgt, saved_seq0.data(), saved_seq0.size(), 0, LLAMA_STATE_SEQ_FLAGS_NONE);
-            if (put != saved_seq0.size()) {
-                SRV_WRN("Glimmer-CL failed to restore seq 0 KV state (%zu/%zu bytes); clearing slot 0 cache\n", put, saved_seq0.size());
-                if (slot0) {
-                    slot0->prompt_clear();
-                }
-            }
-        } else if (slot0 && (had_prompt0 || slot0->shares_cells)) {
-            slot0->prompt_clear();
+        if (!target_was_empty) {
+            SRV_DBG("Glimmer-CL cleared smallest slot %d (%zu cached tokens) after learn\n",
+                    target_slot->id, target_slot->prompt.tokens.size());
+            target_slot->prompt_clear();
         }
 
         return total_learned;
     }
 
-    void maybe_cl_auto_learn_turn(const llama_tokens & all_tokens) {
-        if (all_tokens.size() < 2 || !cl_auto_learn_enabled() || !all_slots_idle()) {
-            return;
+    // Learns ONLY from new ground-truth prompt/user/tool tokens (never unverified generated tokens).
+    // Returns the prompt token offset learned up to (0 if skipped).
+    size_t maybe_cl_auto_learn_turn(
+            const llama_tokens & prompt_tokens,
+            size_t               prev_learned,
+            int32_t              n_system,
+            bool                 has_non_system) {
+        const size_t prompt_len = prompt_tokens.size();
+        if (prompt_len < 2 || prompt_len <= prev_learned || !cl_auto_learn_enabled() || !all_slots_idle()) {
+            return 0;
         }
-        constexpr size_t MAX_AUTO_LEARN_TOKENS = 256;
-        const size_t start = all_tokens.size() > MAX_AUTO_LEARN_TOKENS ? all_tokens.size() - MAX_AUTO_LEARN_TOKENS : 0;
-        llama_tokens turn_tokens(all_tokens.begin() + start, all_tokens.end());
-        const int32_t learned = cl_learn_tokens_safe(turn_tokens, 1, 0.25f);
-        SRV_DBG("Glimmer-CL post-turn auto_learn: %zu accepted tokens -> %d learned\n", turn_tokens.size(), learned);
+        // Never learn on the bare initial system prompt when there are no user/tool tokens yet
+        if (prev_learned == 0) {
+            if (!has_non_system || (n_system >= 0 && prompt_len <= (size_t) n_system)) {
+                SRV_DBG("Glimmer-CL auto_learn skipped bare system prompt (%zu tokens, n_system=%d)\n",
+                        prompt_len, n_system);
+                return 0;
+            }
+        }
+
+        constexpr size_t OVERLAP_TOKENS        = 32;
+        constexpr size_t MAX_AUTO_LEARN_TOKENS = 128;
+        const size_t desired_start = prev_learned > OVERLAP_TOKENS ? prev_learned - OVERLAP_TOKENS : 0;
+        const size_t start = std::max(desired_start, prompt_len > MAX_AUTO_LEARN_TOKENS ? prompt_len - MAX_AUTO_LEARN_TOKENS : 0);
+        if (prompt_len - start < 2) {
+            return 0;
+        }
+
+        llama_tokens turn_tokens(prompt_tokens.begin() + start, prompt_tokens.end());
+        const int32_t learned = cl_learn_tokens_safe(turn_tokens, 1, 0.25f, /*is_auto_learn=*/true);
+        if (learned < 0) {
+            return 0;
+        }
+        const uint64_t req_id = record_cl_turn(turn_tokens);
+        SRV_DBG("Glimmer-CL post-turn auto_learn: prompt[%zu..%zu) (%zu tokens, req_id=%llu) -> %d learned\n",
+                start, prompt_len, turn_tokens.size(), (unsigned long long) req_id, learned);
+        return prompt_len;
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -4005,21 +4091,7 @@ private:
                     llama_cl_get_status(ctx_tgt, &st);
                     auto res = std::make_unique<server_task_result_cl>();
                     res->id = task.id;
-                    res->data = json {
-                        {"enabled",              st.enabled},
-                        {"dir",                  params_base.cl_dir},
-                        {"steps",                st.total_steps},
-                        {"total_tokens_learned", st.total_tokens_learned},
-                        {"mean_surprise",        st.mean_surprise},
-                        {"snr_pass_rate",        st.snr_pass_rate},
-                        {"plastic_l2_norm",      st.plastic_l2_norm},
-                        {"episodic_count",       st.episodic_count},
-                        {"episodic_hits",        st.episodic_hits},
-                        {"value_forecast",       st.value_forecast},
-                        {"last_td_credit",       st.last_td_credit},
-                        {"auto_learn",           st.auto_learn},
-                        {"episodic_enabled",     st.episodic_enabled},
-                    };
+                    res->data = cl_status_to_json(st);
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_CL_CONFIG:
@@ -4051,21 +4123,7 @@ private:
                     llama_cl_get_status(ctx_tgt, &st);
                     auto res = std::make_unique<server_task_result_cl>();
                     res->id = task.id;
-                    res->data = json {
-                        {"enabled",              st.enabled},
-                        {"dir",                  params_base.cl_dir},
-                        {"steps",                st.total_steps},
-                        {"total_tokens_learned", st.total_tokens_learned},
-                        {"mean_surprise",        st.mean_surprise},
-                        {"snr_pass_rate",        st.snr_pass_rate},
-                        {"plastic_l2_norm",      st.plastic_l2_norm},
-                        {"episodic_count",       st.episodic_count},
-                        {"episodic_hits",        st.episodic_hits},
-                        {"value_forecast",       st.value_forecast},
-                        {"last_td_credit",       st.last_td_credit},
-                        {"auto_learn",           st.auto_learn},
-                        {"episodic_enabled",     st.episodic_enabled},
-                    };
+                    res->data = cl_status_to_json(st);
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_CL_FEEDBACK:
@@ -4075,13 +4133,33 @@ private:
                         send_error(task, "Glimmer-CL is not initialized (start server with --continual-learn <dir>)", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    const float goal_met = task.cl_body.at("goal_met").get<float>();
+                    const json & body = task.cl_body;
+                    const float goal_met = body.at("goal_met").get<float>();
+                    uint64_t feedback_req_id = cl_last_request_id;
+                    if (body.contains("request_id") && !body.at("request_id").is_null()) {
+                        const uint64_t req_id = body.at("request_id").get<uint64_t>();
+                        const cl_turn_record * rec = find_cl_turn(req_id);
+                        if (!rec) {
+                            send_error(task, "Unknown or expired request_id", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (req_id != cl_last_request_id) {
+                            if (!all_slots_idle()) {
+                                send_error(task, "Cannot replay feedback request_id while slots are actively processing", ERROR_TYPE_UNAVAILABLE);
+                                break;
+                            }
+                            cl_learn_tokens_safe(rec->tokens, 1, 0.0f, /*is_auto_learn=*/false);
+                            cl_last_request_id = req_id;
+                        }
+                        feedback_req_id = req_id;
+                    }
                     llama_cl_feedback(ctx_tgt, goal_met);
                     llama_cl_get_status(ctx_tgt, &st);
                     auto res = std::make_unique<server_task_result_cl>();
                     res->id = task.id;
                     res->data = json {
                         {"ok",             true},
+                        {"request_id",     feedback_req_id},
                         {"value_forecast", st.value_forecast},
                         {"last_td_credit", st.last_td_credit},
                     };
@@ -4111,21 +4189,7 @@ private:
                     llama_cl_get_status(ctx_tgt, &st);
                     auto res = std::make_unique<server_task_result_cl>();
                     res->id = task.id;
-                    res->data = json {
-                        {"enabled",              st.enabled},
-                        {"dir",                  params_base.cl_dir},
-                        {"steps",                st.total_steps},
-                        {"total_tokens_learned", st.total_tokens_learned},
-                        {"mean_surprise",        st.mean_surprise},
-                        {"snr_pass_rate",        st.snr_pass_rate},
-                        {"plastic_l2_norm",      st.plastic_l2_norm},
-                        {"episodic_count",       st.episodic_count},
-                        {"episodic_hits",        st.episodic_hits},
-                        {"value_forecast",       st.value_forecast},
-                        {"last_td_credit",       st.last_td_credit},
-                        {"auto_learn",           st.auto_learn},
-                        {"episodic_enabled",     st.episodic_enabled},
-                    };
+                    res->data = cl_status_to_json(st);
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_CL_CHECKPOINT:
@@ -4185,16 +4249,18 @@ private:
                         send_error(task, "Field 'text' must tokenize to at least 2 tokens", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
-                    const int32_t learned = cl_learn_tokens_safe(tokens, passes, weight_scale);
+                    const int32_t learned = cl_learn_tokens_safe(tokens, passes, weight_scale, /*is_auto_learn=*/false);
+                    const uint64_t req_id = record_cl_turn(tokens);
                     llama_cl_get_status(ctx_tgt, &st);
                     auto res = std::make_unique<server_task_result_cl>();
                     res->id = task.id;
                     res->data = json {
-                        {"ok",      true},
-                        {"tokens",  tokens.size()},
-                        {"passes",  passes},
-                        {"learned", learned},
-                        {"status",  cl_status_to_json(st)},
+                        {"ok",         true},
+                        {"request_id", req_id},
+                        {"tokens",     tokens.size()},
+                        {"passes",     passes},
+                        {"learned",    learned},
+                        {"status",     cl_status_to_json(st)},
                     };
                     queue_results.send(std::move(res));
                 } break;
@@ -5343,6 +5409,7 @@ private:
                         metrics.add_prompt_cached(n_past);
 
                         slot.prompt.tokens.keep_first(n_past);
+                        slot.cl_last_learned_prompt_tokens = std::min(slot.cl_last_learned_prompt_tokens, (size_t) n_past);
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -5601,6 +5668,7 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        slot.cl_prompt_tokens = slot.prompt.tokens.get_text_tokens().size();
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -5790,6 +5858,7 @@ private:
         batch.remove_slot(victim->id, off);
 
         victim->prompt.tokens.keep_first(victim->prompt.n_tokens() - n_removed);
+        victim->cl_last_learned_prompt_tokens = std::min(victim->cl_last_learned_prompt_tokens, (size_t) victim->prompt.n_tokens());
 
         // the drafts were in the entries removed above, they are made again after resuming
         if (victim->can_speculate()) {
@@ -6093,15 +6162,41 @@ private:
 
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
-                llama_tokens turn_tokens;
+                llama_tokens cl_turn_prompt;
+                size_t       cl_prev_learned   = 0;
+                int32_t      cl_n_system       = -1;
+                bool         cl_has_non_system = true;
+                server_slot * cl_origin_slot   = nullptr;
                 if (cl_auto_learn_enabled() && slot.task && !slot.task->is_child() && !slot.task->is_stateless() &&
                     slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
-                    turn_tokens = slot.prompt.tokens.get_text_tokens();
+                    const llama_tokens all_toks = slot.prompt.tokens.get_text_tokens();
+                    const size_t p_len = std::min(slot.cl_prompt_tokens, all_toks.size());
+                    if (p_len >= 2) {
+                        cl_turn_prompt.assign(all_toks.begin(), all_toks.begin() + p_len);
+                        cl_prev_learned = std::min(slot.cl_last_learned_prompt_tokens, p_len);
+                        cl_n_system     = slot.prompt.n_system;
+                        const auto & spans = slot.task->params.message_spans.spans;
+                        if (!spans.empty()) {
+                            cl_has_non_system = false;
+                            for (const auto & sp : spans) {
+                                if (sp.role == COMMON_CHAT_ROLE_USER || sp.role == COMMON_CHAT_ROLE_TOOL) {
+                                    cl_has_non_system = true;
+                                    break;
+                                }
+                            }
+                        }
+                        cl_origin_slot = &slot;
+                    }
                 }
                 slot.print_timings();
                 send_final_response(slot);
                 slot.release();
-                maybe_cl_auto_learn_turn(turn_tokens);
+                if (!cl_turn_prompt.empty()) {
+                    const size_t learned_end = maybe_cl_auto_learn_turn(cl_turn_prompt, cl_prev_learned, cl_n_system, cl_has_non_system);
+                    if (learned_end > 0 && cl_origin_slot && (size_t) cl_origin_slot->prompt.n_tokens() >= learned_end) {
+                        cl_origin_slot->cl_last_learned_prompt_tokens = learned_end;
+                    }
+                }
 
                 return;
             }
@@ -7007,15 +7102,41 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
-                    llama_tokens turn_tokens;
+                    llama_tokens cl_turn_prompt;
+                    size_t       cl_prev_learned   = 0;
+                    int32_t      cl_n_system       = -1;
+                    bool         cl_has_non_system = true;
+                    server_slot * cl_origin_slot   = nullptr;
                     if (cl_auto_learn_enabled() && slot.task && !slot.task->is_child() && !slot.task->is_stateless() &&
                         slot.task->type == SERVER_TASK_TYPE_COMPLETION) {
-                        turn_tokens = slot.prompt.tokens.get_text_tokens();
+                        const llama_tokens all_toks = slot.prompt.tokens.get_text_tokens();
+                        const size_t p_len = std::min(slot.cl_prompt_tokens, all_toks.size());
+                        if (p_len >= 2) {
+                            cl_turn_prompt.assign(all_toks.begin(), all_toks.begin() + p_len);
+                            cl_prev_learned = std::min(slot.cl_last_learned_prompt_tokens, p_len);
+                            cl_n_system     = slot.prompt.n_system;
+                            const auto & spans = slot.task->params.message_spans.spans;
+                            if (!spans.empty()) {
+                                cl_has_non_system = false;
+                                for (const auto & sp : spans) {
+                                    if (sp.role == COMMON_CHAT_ROLE_USER || sp.role == COMMON_CHAT_ROLE_TOOL) {
+                                        cl_has_non_system = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            cl_origin_slot = &slot;
+                        }
                     }
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
-                    maybe_cl_auto_learn_turn(turn_tokens);
+                    if (!cl_turn_prompt.empty()) {
+                        const size_t learned_end = maybe_cl_auto_learn_turn(cl_turn_prompt, cl_prev_learned, cl_n_system, cl_has_non_system);
+                        if (learned_end > 0 && cl_origin_slot && (size_t) cl_origin_slot->prompt.n_tokens() >= learned_end) {
+                            cl_origin_slot->cl_last_learned_prompt_tokens = learned_end;
+                        }
+                    }
 
                     return;
                 }
@@ -9615,6 +9736,14 @@ void server_routes::init_routes() {
             auto res = create_response();
             res->error(format_error_response("Request body must be a JSON object with numeric 'goal_met' in [0.0, 1.0]", ERROR_TYPE_INVALID_REQUEST));
             return res;
+        }
+        if (body.contains("request_id") && !body.at("request_id").is_null()) {
+            const auto & rid = body.at("request_id");
+            if (!rid.is_number_integer() || rid.get<int64_t>() < 0) {
+                auto res = create_response();
+                res->error(format_error_response("Field 'request_id' must be a non-negative integer", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
         }
         return dispatch_cl_task(req, SERVER_TASK_TYPE_CL_FEEDBACK, body);
     };

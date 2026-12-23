@@ -250,6 +250,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             ggml_tensor * h_b = ggml_mul_mat(ctx0, ad.B_dev, h_a);
             cur = ggml_add(ctx0, cur, h_b);
         }
+        // Fixed-address GPU episodic associative memory (CUDA-graph safe; zeroed when disabled)
+        if (cl_state->ep_keys_dev && cl_state->ep_vals_dev) {
+            ggml_tensor * h_norm   = ggml_l2_norm(ctx0, cur, 1e-6f);
+            ggml_tensor * sim      = ggml_mul_mat(ctx0, cl_state->ep_keys_dev, h_norm);
+            ggml_tensor * w        = ggml_relu(ctx0, ggml_scale_bias(ctx0, sim, 1.0f, -llama_continual_state::EP_GPU_SIM_THRESHOLD));
+            ggml_tensor * delta_ep = ggml_mul_mat(ctx0, cl_state->ep_vals_dev, w);
+            cur = ggml_add(ctx0, cur, delta_ep);
+        }
     }
     res->t_embd = cur;
 

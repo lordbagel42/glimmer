@@ -98,12 +98,28 @@ struct llama_continual_state {
     double   snr_pass_rate        = 0.0;
 
     // Phase 3: Utility-gated episodic memory
+    static constexpr int32_t N_EP_GPU = 256;
+    static constexpr float   EP_GPU_SIM_THRESHOLD = 0.85f;
+    static constexpr float   EP_GPU_VAL_SCALE     = 1.5f;
+
     std::vector<float>                 proj_matrix; // [proj_dim * n_embd]
     std::vector<float>                 ep_keys;     // [n_episodes * proj_dim], L2-normalized
     std::vector<llama_cl_episode_meta> ep_meta;
     uint64_t episodic_hits      = 0;
     uint64_t episodic_rewards   = 0;
     uint64_t episodic_penalties = 0;
+
+    // Fixed-address GPU episodic associative memory bank (allocated once inside buf_dev)
+    ggml_tensor * ep_keys_dev = nullptr; // F16 [n_embd, N_EP_GPU]
+    ggml_tensor * ep_vals_dev = nullptr; // F16 [N_EP_GPU, n_embd]
+    std::vector<ggml_fp16_t> ep_keys_host_f16; // [N_EP_GPU * n_embd], row s is key s
+    std::vector<ggml_fp16_t> ep_vals_host_f16; // [n_embd * N_EP_GPU], row i has slot s at i * N_EP_GPU + s
+    std::vector<llama_token> ep_gpu_tokens;    // [N_EP_GPU], -1 if empty
+    std::vector<float>       ep_gpu_utility;   // [N_EP_GPU]
+    std::vector<uint64_t>    ep_gpu_step;      // [N_EP_GPU]
+    int32_t                  ep_gpu_count = 0;
+    bool                     ep_gpu_dirty = false;
+    bool                     ep_gpu_vals_zeroed = false;
 
     // Phase 4: TD value forecast head
     std::vector<float> w_v;     // [n_embd]
@@ -158,10 +174,12 @@ struct llama_continual_state {
     bool init(const llama_model & model, const llama_cl_params & p);
     void sync_weights_to_device();
     void sync_adapter_to_device(size_t k);
+    void sync_episodic_to_device(bool force = false);
     bool dequant_output_row(int32_t row, float * out) const;
     void project_normalize(const float * h, float * out) const;
     void apply_episodic(const float * h, float * logits);
     void update_episodic(const float * h_proj, llama_token target, float surprise);
+    void upsert_gpu_episode(const float * h_res, llama_token target, float surprise);
     float predict_value(const float * h) const;
     void observe_step(
             const float * const * layer_inps,

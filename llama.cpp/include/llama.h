@@ -1838,6 +1838,7 @@ extern "C" {
         double   snr_pass_rate;
         double   plastic_l2_norm;
         uint32_t episodic_count;
+        uint32_t episodic_gpu_count;
         uint64_t episodic_hits;
         uint64_t episodic_rewards;
         uint64_t episodic_penalties;
@@ -1858,6 +1859,7 @@ extern "C" {
     LLAMA_API void     llama_cl_set_surprise_threshold(struct llama_context * ctx, float surprise_threshold);
     LLAMA_API bool     llama_cl_consolidate(struct llama_context * ctx);
     LLAMA_API int32_t  llama_cl_learn_tokens(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens, float weight_scale);
+    LLAMA_API int32_t  llama_cl_learn_tokens_seq(struct llama_context * ctx, const llama_token * tokens, int32_t n_tokens, float weight_scale, llama_seq_id seq_id);
     LLAMA_API void     llama_cl_apply_episodic(struct llama_context * ctx, const float * h, float * logits);
     LLAMA_API void     llama_cl_apply_episodic_last(struct llama_context * ctx, float * logits);
     LLAMA_API float    llama_cl_feedback(struct llama_context * ctx, float goal_met);

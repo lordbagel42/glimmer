@@ -19,11 +19,12 @@
 
 namespace {
 
-constexpr uint32_t CL_MAGIC_PLASTIC  = 0x474C4350u; // "GLCP"
-constexpr uint32_t CL_MAGIC_EPISODIC = 0x474C4345u; // "GLCE"
-constexpr uint32_t CL_MAGIC_VALUE    = 0x474C4356u; // "GLCV"
-constexpr uint32_t CL_MAGIC_NEURONS  = 0x474C434Eu; // "GLCN"
-constexpr uint32_t CL_FILE_VERSION   = 1u;
+constexpr uint32_t CL_MAGIC_PLASTIC      = 0x474C4350u; // "GLCP"
+constexpr uint32_t CL_MAGIC_EPISODIC     = 0x474C4345u; // "GLCE"
+constexpr uint32_t CL_MAGIC_EPISODIC_GPU = 0x474C4347u; // "GLCG"
+constexpr uint32_t CL_MAGIC_VALUE        = 0x474C4356u; // "GLCV"
+constexpr uint32_t CL_MAGIC_NEURONS      = 0x474C434Eu; // "GLCN"
+constexpr uint32_t CL_FILE_VERSION       = 1u;
 
 inline float clampf(float x, float lo, float hi) {
     return x < lo ? lo : (x > hi ? hi : x);
@@ -74,6 +75,46 @@ bool read_vec(std::ifstream & is, std::vector<T> & v) {
     }
     is.read(reinterpret_cast<char *>(v.data()), v.size() * sizeof(T));
     return is.good();
+}
+
+inline void clamp_a_rows(std::vector<float> & A, int32_t r, int32_t n_embd, float max_row_norm) {
+    if (max_row_norm <= 0.0f) {
+        return;
+    }
+    const double max_sq = (double) max_row_norm * (double) max_row_norm;
+    for (int32_t j = 0; j < r; ++j) {
+        float * row = A.data() + (size_t) j * (size_t) n_embd;
+        double norm_sq = 0.0;
+        for (int32_t i = 0; i < n_embd; ++i) {
+            norm_sq += (double) row[i] * (double) row[i];
+        }
+        if (norm_sq > max_sq) {
+            const float s = max_row_norm / (float) std::sqrt(norm_sq);
+            for (int32_t i = 0; i < n_embd; ++i) {
+                row[i] *= s;
+            }
+        }
+    }
+}
+
+inline void clamp_b_cols(std::vector<float> & B, int32_t r, int32_t n_embd, float max_col_norm) {
+    if (max_col_norm <= 0.0f) {
+        return;
+    }
+    const double max_sq = (double) max_col_norm * (double) max_col_norm;
+    for (int32_t j = 0; j < r; ++j) {
+        double norm_sq = 0.0;
+        for (int32_t i = 0; i < n_embd; ++i) {
+            const float v = B[(size_t) i * (size_t) r + (size_t) j];
+            norm_sq += (double) v * (double) v;
+        }
+        if (norm_sq > max_sq) {
+            const float s = max_col_norm / (float) std::sqrt(norm_sq);
+            for (int32_t i = 0; i < n_embd; ++i) {
+                B[(size_t) i * (size_t) r + (size_t) j] *= s;
+            }
+        }
+    }
 }
 
 } // namespace
@@ -158,9 +199,9 @@ bool llama_continual_state::init(const llama_model & model, const llama_cl_param
     adapters.clear();
     adapters.resize(n_adapters);
 
-    // Create dedicated ggml context for fixed-address GPU tensors
+    // Create dedicated ggml context for fixed-address GPU tensors (adapters + episodic bank)
     ggml_init_params gparams = {
-        /*.mem_size   =*/ (size_t) ggml_tensor_overhead() * 2 * (size_t) n_adapters,
+        /*.mem_size   =*/ (size_t) ggml_tensor_overhead() * (2 * (size_t) n_adapters + 2),
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
@@ -199,7 +240,13 @@ bool llama_continual_state::init(const llama_model & model, const llama_cl_param
         ggml_set_name(ad.B_dev, name_b);
     }
 
-    // Allocate all A_dev / B_dev in one dedicated backend buffer on model's output device
+    // Fixed-address GPU episodic associative memory tensors (F16)
+    ep_keys_dev = ggml_new_tensor_2d(ctx_dev.get(), GGML_TYPE_F16, n_embd, N_EP_GPU);
+    ep_vals_dev = ggml_new_tensor_2d(ctx_dev.get(), GGML_TYPE_F16, N_EP_GPU, n_embd);
+    ggml_set_name(ep_keys_dev, "cl_ep_keys");
+    ggml_set_name(ep_vals_dev, "cl_ep_vals");
+
+    // Allocate all A_dev / B_dev / episodic bank tensors in one dedicated backend buffer on model's output device
     dev = model.dev_output();
     ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_buffer_type(dev) : ggml_backend_cpu_buffer_type();
     buf_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_dev.get(), buft));
@@ -269,6 +316,16 @@ bool llama_continual_state::init(const llama_model & model, const llama_cl_param
         }
         ep_keys.clear();
         ep_meta.clear();
+
+        ep_keys_host_f16.assign((size_t) N_EP_GPU * (size_t) n_embd, 0);
+        ep_vals_host_f16.assign((size_t) n_embd * (size_t) N_EP_GPU, 0);
+        ep_gpu_tokens.assign(N_EP_GPU, -1);
+        ep_gpu_utility.assign(N_EP_GPU, 0.0f);
+        ep_gpu_step.assign(N_EP_GPU, 0);
+        ep_gpu_count = 0;
+        ep_gpu_dirty = false;
+        ep_gpu_vals_zeroed = false;
+        sync_episodic_to_device(true);
     }
 
     // Phase 4: linear value forecast head
@@ -324,6 +381,124 @@ void llama_continual_state::sync_weights_to_device() {
     for (size_t k = 0; k < adapters.size(); ++k) {
         sync_adapter_to_device(k);
     }
+}
+
+void llama_continual_state::sync_episodic_to_device(bool force) {
+    if (!ep_keys_dev || !ep_vals_dev) {
+        return;
+    }
+    if (params.episodic_enabled) {
+        if (force || ep_gpu_dirty || ep_gpu_vals_zeroed) {
+            if (!ep_keys_host_f16.empty()) {
+                ggml_backend_tensor_set(ep_keys_dev, ep_keys_host_f16.data(), 0,
+                        ep_keys_host_f16.size() * sizeof(ggml_fp16_t));
+            }
+            if (!ep_vals_host_f16.empty()) {
+                ggml_backend_tensor_set(ep_vals_dev, ep_vals_host_f16.data(), 0,
+                        ep_vals_host_f16.size() * sizeof(ggml_fp16_t));
+            }
+            ep_gpu_dirty = false;
+            ep_gpu_vals_zeroed = false;
+        }
+    } else {
+        if (force || !ep_gpu_vals_zeroed) {
+            if (force && !ep_keys_host_f16.empty()) {
+                ggml_backend_tensor_set(ep_keys_dev, ep_keys_host_f16.data(), 0,
+                        ep_keys_host_f16.size() * sizeof(ggml_fp16_t));
+            }
+            if (!ep_vals_host_f16.empty()) {
+                std::vector<ggml_fp16_t> zeros(ep_vals_host_f16.size(), 0);
+                ggml_backend_tensor_set(ep_vals_dev, zeros.data(), 0,
+                        zeros.size() * sizeof(ggml_fp16_t));
+            }
+            ep_gpu_vals_zeroed = true;
+        }
+    }
+}
+
+void llama_continual_state::upsert_gpu_episode(const float * h_res, llama_token target, float surprise) {
+    if (!params.episodic_enabled || !h_res || !ep_keys_dev || !ep_vals_dev || target < 0 || target >= n_vocab) {
+        return;
+    }
+    double norm_sq = 0.0;
+    for (int32_t i = 0; i < n_embd; ++i) {
+        norm_sq += (double) h_res[i] * (double) h_res[i];
+    }
+    if (norm_sq <= 1e-12) {
+        return;
+    }
+    const float inv_norm = (float) (1.0 / std::sqrt(norm_sq));
+
+    std::vector<float> key(n_embd);
+    for (int32_t i = 0; i < n_embd; ++i) {
+        key[i] = h_res[i] * inv_norm;
+    }
+
+    int32_t best_match_same = -1;
+    float   best_sim_same   = -1.0f;
+
+    for (int32_t s = 0; s < ep_gpu_count; ++s) {
+        const ggml_fp16_t * krow = ep_keys_host_f16.data() + (size_t) s * (size_t) n_embd;
+        float sim = 0.0f;
+        for (int32_t i = 0; i < n_embd; ++i) {
+            sim += key[i] * ggml_fp16_to_fp32(krow[i]);
+        }
+        if (sim > EP_GPU_SIM_THRESHOLD) {
+            if (ep_gpu_tokens[s] == target) {
+                ep_gpu_utility[s] = std::min(ep_gpu_utility[s] + 1.0f, 100.0f);
+                episodic_hits++;
+                if (sim > best_sim_same) {
+                    best_sim_same = sim;
+                    best_match_same = s;
+                }
+            } else {
+                ep_gpu_utility[s] = std::max(ep_gpu_utility[s] - 0.3f, -10.0f);
+            }
+        }
+    }
+
+    if (surprise < params.surprise_threshold || !output_ptr) {
+        return;
+    }
+    if (best_match_same >= 0 && best_sim_same > 0.96f) {
+        ep_gpu_step[best_match_same] = total_steps;
+        return;
+    }
+
+    if (!dequant_output_row(target, tmp_row.data())) {
+        return;
+    }
+    double val_norm_sq = 0.0;
+    for (int32_t i = 0; i < n_embd; ++i) {
+        val_norm_sq += (double) tmp_row[i] * (double) tmp_row[i];
+    }
+    if (val_norm_sq <= 1e-12) {
+        return;
+    }
+    const float val_scale = EP_GPU_VAL_SCALE * (float) (1.0 / std::sqrt(val_norm_sq));
+
+    int32_t slot = -1;
+    if (ep_gpu_count < N_EP_GPU) {
+        slot = ep_gpu_count++;
+    } else {
+        slot = 0;
+        for (int32_t s = 1; s < N_EP_GPU; ++s) {
+            if (ep_gpu_utility[s] < ep_gpu_utility[slot] ||
+               (ep_gpu_utility[s] == ep_gpu_utility[slot] && ep_gpu_step[s] < ep_gpu_step[slot])) {
+                slot = s;
+            }
+        }
+    }
+
+    ggml_fp16_t * krow = ep_keys_host_f16.data() + (size_t) slot * (size_t) n_embd;
+    for (int32_t i = 0; i < n_embd; ++i) {
+        krow[i] = ggml_fp32_to_fp16(key[i]);
+        ep_vals_host_f16[(size_t) i * (size_t) N_EP_GPU + (size_t) slot] = ggml_fp32_to_fp16(tmp_row[i] * val_scale);
+    }
+    ep_gpu_tokens[slot]  = target;
+    ep_gpu_utility[slot] = 1.0f;
+    ep_gpu_step[slot]    = total_steps;
+    ep_gpu_dirty         = true;
 }
 
 bool llama_continual_state::dequant_output_row(int32_t row, float * out) const {
@@ -525,17 +700,23 @@ void llama_continual_state::observe_step(
         has_last_h = true;
     }
 
-    // Phase 3: Episodic memory reward/penalty + gated insertion
+    // Phase 3: Episodic memory reward/penalty + gated insertion (CPU projected + GPU associative bank)
     if (params.episodic_enabled && h_res) {
         project_normalize(h_res, tmp_proj.data());
         update_episodic(tmp_proj.data(), target, surprise);
+        upsert_gpu_episode(h_res, target, surprise);
     }
 
     // Surprise pacing: skip weight updates on predictable tokens
-    if (surprise < params.surprise_threshold || weight_scale == 0.0f || !output_ptr) {
+    if (surprise < params.surprise_threshold || !output_ptr) {
         total_tokens_skipped++;
+        if (sync_gpu) {
+            sync_episodic_to_device();
+        }
         return;
     }
+
+    const bool trace_only = (weight_scale == 0.0f);
 
     // Top-K sparse exact logit gradient:
     //   g_h = sum_{k in TopK(logits, K) U {target}} (p_k - 1_{k==target}) * scale_k * W_out[k]
@@ -562,7 +743,7 @@ void llama_continual_state::observe_step(
             const float t = logits[tok] / softcap;
             scale_k *= std::max(0.0f, 1.0f - t * t);
         }
-        coeff *= scale_k * weight_scale;
+        coeff *= scale_k;
         if (std::fabs(coeff) < 1e-10f) {
             return;
         }
@@ -599,9 +780,13 @@ void llama_continual_state::observe_step(
     const float con_snr  = params.consolidate_snr;
     const float con_a    = params.consolidate_alpha;
 
-    opt_step++;
-    const float bc1 = 1.0f - std::pow(b1, (float) opt_step);
-    const float bc2 = 1.0f - std::pow(b2, (float) opt_step);
+    if (!trace_only) {
+        opt_step++;
+    }
+    const float bc1 = 1.0f - std::pow(b1, (float) std::max<uint64_t>(opt_step, 1));
+    const float bc2 = 1.0f - std::pow(b2, (float) std::max<uint64_t>(opt_step, 1));
+    const float abs_ws = std::fabs(weight_scale);
+    const float dir    = (weight_scale < 0.0f) ? -1.0f : 1.0f;
 
     uint64_t total_params_checked = 0;
     uint64_t total_params_passed  = 0;
@@ -663,6 +848,7 @@ void llama_continual_state::observe_step(
 
         const float lam = ad.trace_decay;
         const float layer_lr = (k == res_slot) ? lr : (lr * 0.02f * c_scale);
+        const float eff_lr   = layer_lr * abs_ws;
 
         auto update_param_array = [&](
                 std::vector<float> & theta,
@@ -670,13 +856,15 @@ void llama_continual_state::observe_step(
                 std::vector<float> & m_arr,
                 std::vector<float> & v_arr,
                 std::vector<float> & e_arr,
-                const float * g_arr,
-                float max_norm) {
-            double norm_sq = 0.0;
+                const float * g_arr) {
             for (size_t idx = 0; idx < n_elems; ++idx) {
                 const float g = g_arr[idx] * clip_scale;
                 // Eligibility trace for delayed TD credit (kept separate from supervised Adam m/v)
                 e_arr[idx] = lam * e_arr[idx] + g;
+
+                if (trace_only) {
+                    continue;
+                }
 
                 const float m = b1 * m_arr[idx] + one_m_b1 * g;
                 const float v = b2 * v_arr[idx] + one_m_b2 * (g * g);
@@ -696,30 +884,36 @@ void llama_continual_state::observe_step(
                 }
 
                 const float step = m_hat / (std::sqrt(v_hat) + 1e-8f);
-                const float th = theta[idx] - (layer_lr * surprise_scale * gate * step + anc_dec * (theta[idx] - theta_slow[idx]));
+                const float th = theta[idx] - (eff_lr * surprise_scale * gate * dir * step + anc_dec * (theta[idx] - theta_slow[idx]));
                 theta[idx] = th;
-                norm_sq += (double) th * (double) th;
 
                 if (snr > con_snr) {
                     theta_slow[idx] += con_a * (th - theta_slow[idx]);
                 }
             }
-            if (max_norm > 0.0f && norm_sq > (double) max_norm * (double) max_norm) {
-                const float s = max_norm / (float) std::sqrt(norm_sq);
-                for (size_t idx = 0; idx < n_elems; ++idx) {
-                    theta[idx] *= s;
-                }
-            }
         };
 
-        const float max_b_norm = (k == res_slot) ? 0.65f : 0.25f;
-        const float max_a_norm = 16.0f;
-        update_param_array(ad.A_host, ad.A_slow, ad.A_m, ad.A_v, ad.A_trace, tmp_g_A.data(), max_a_norm);
-        update_param_array(ad.B_host, ad.B_slow, ad.B_m, ad.B_v, ad.B_trace, tmp_g_B.data(), max_b_norm);
+        update_param_array(ad.A_host, ad.A_slow, ad.A_m, ad.A_v, ad.A_trace, tmp_g_A.data());
+        update_param_array(ad.B_host, ad.B_slow, ad.B_m, ad.B_v, ad.B_trace, tmp_g_B.data());
 
-        if (sync_gpu) {
-            sync_adapter_to_device(k);
+        if (!trace_only) {
+            const float max_b_col_norm = (k == res_slot) ? 0.08f : 0.025f;
+            const float max_a_row_norm = 1.5f;
+            clamp_a_rows(ad.A_host, r, n_embd, max_a_row_norm);
+            clamp_b_cols(ad.B_host, r, n_embd, max_b_col_norm);
+            if (sync_gpu) {
+                sync_adapter_to_device(k);
+            }
         }
+    }
+
+    if (sync_gpu) {
+        sync_episodic_to_device();
+    }
+
+    if (trace_only) {
+        total_tokens_skipped++;
+        return;
     }
 
     total_tokens_learned++;
@@ -757,22 +951,16 @@ float llama_continual_state::apply_feedback(float goal_met) {
         for (size_t k = 0; k < adapters.size(); ++k) {
             auto & ad = adapters[k];
             const size_t n_elems = ad.A_host.size();
-            double b_norm_sq = 0.0;
             for (size_t i = 0; i < n_elems; ++i) {
                 ad.A_host[i] -= fb_lr * ad.A_trace[i];
                 ad.B_host[i] -= fb_lr * ad.B_trace[i];
-                b_norm_sq += (double) ad.B_host[i] * (double) ad.B_host[i];
                 // Decay trace slightly after consumption
                 ad.A_trace[i] *= ad.trace_decay;
                 ad.B_trace[i] *= ad.trace_decay;
             }
-            const float max_b = ((int32_t) k == res_slot) ? 0.65f : 0.25f;
-            if (b_norm_sq > (double) max_b * (double) max_b) {
-                const float s = max_b / (float) std::sqrt(b_norm_sq);
-                for (size_t i = 0; i < n_elems; ++i) {
-                    ad.B_host[i] *= s;
-                }
-            }
+            const float max_b_col_norm = ((int32_t) k == res_slot) ? 0.08f : 0.025f;
+            clamp_a_rows(ad.A_host, ad.rank, n_embd, 1.5f);
+            clamp_b_cols(ad.B_host, ad.rank, n_embd, max_b_col_norm);
             sync_adapter_to_device(k);
         }
     }
@@ -849,6 +1037,14 @@ void llama_continual_state::reset_plastic() {
 void llama_continual_state::reset_episodic() {
     ep_keys.clear();
     ep_meta.clear();
+    std::fill(ep_keys_host_f16.begin(), ep_keys_host_f16.end(), 0);
+    std::fill(ep_vals_host_f16.begin(), ep_vals_host_f16.end(), 0);
+    std::fill(ep_gpu_tokens.begin(), ep_gpu_tokens.end(), -1);
+    std::fill(ep_gpu_utility.begin(), ep_gpu_utility.end(), 0.0f);
+    std::fill(ep_gpu_step.begin(), ep_gpu_step.end(), 0);
+    ep_gpu_count = 0;
+    ep_gpu_dirty = false;
+    sync_episodic_to_device(true);
     episodic_hits      = 0;
     episodic_rewards   = 0;
     episodic_penalties = 0;
@@ -882,6 +1078,10 @@ uint64_t llama_continual_state::estimate_cpu_bytes() const {
     bytes += proj_matrix.size() * sizeof(float);
     bytes += ep_keys.size() * sizeof(float);
     bytes += ep_meta.size() * sizeof(llama_cl_episode_meta);
+    bytes += (ep_keys_host_f16.size() + ep_vals_host_f16.size()) * sizeof(ggml_fp16_t);
+    bytes += ep_gpu_tokens.size() * sizeof(llama_token);
+    bytes += ep_gpu_utility.size() * sizeof(float);
+    bytes += ep_gpu_step.size() * sizeof(uint64_t);
     bytes += (w_v.size() + last_h.size()) * sizeof(float);
     return bytes;
 }
@@ -908,6 +1108,7 @@ void llama_continual_state::get_status(llama_cl_status * status) const {
     status->last_surprise        = last_surprise;
     status->snr_pass_rate        = snr_pass_rate;
     status->episodic_count       = (uint32_t) ep_meta.size();
+    status->episodic_gpu_count   = (uint32_t) ep_gpu_count;
     status->episodic_hits        = episodic_hits;
     status->episodic_rewards     = episodic_rewards;
     status->episodic_penalties   = episodic_penalties;
@@ -984,6 +1185,26 @@ bool llama_continual_state::save(const char * dir) const {
                   write_pod(os, episodic_penalties) &&
                   write_vec(os, proj_matrix) && write_vec(os, ep_keys) &&
                   write_vec(os, ep_meta);
+        if (!ok) {
+            return false;
+        }
+    }
+
+    // 2b. episodic_gpu.bin (fixed-address GPU episodic bank)
+    {
+        std::ofstream os(base + "/episodic_gpu.bin", std::ios::binary | std::ios::trunc);
+        if (!os) {
+            return false;
+        }
+        const uint32_t magic = CL_MAGIC_EPISODIC_GPU;
+        const uint32_t ver   = CL_FILE_VERSION;
+        const int32_t  n_cap = N_EP_GPU;
+        bool ok = write_pod(os, magic) && write_pod(os, ver) &&
+                  write_pod(os, n_embd) && write_pod(os, n_cap) &&
+                  write_pod(os, ep_gpu_count) &&
+                  write_vec(os, ep_keys_host_f16) && write_vec(os, ep_vals_host_f16) &&
+                  write_vec(os, ep_gpu_tokens) && write_vec(os, ep_gpu_utility) &&
+                  write_vec(os, ep_gpu_step);
         if (!ok) {
             return false;
         }
@@ -1122,6 +1343,33 @@ bool llama_continual_state::load(const char * dir) {
         }
     }
 
+    // 2b. episodic_gpu.bin (optional if missing)
+    {
+        std::ifstream is(base + "/episodic_gpu.bin", std::ios::binary);
+        if (is) {
+            uint32_t magic = 0, ver = 0;
+            int32_t f_embd = 0, f_cap = 0, f_cnt = 0;
+            if (read_pod(is, magic) && read_pod(is, ver) &&
+                magic == CL_MAGIC_EPISODIC_GPU && ver == CL_FILE_VERSION &&
+                read_pod(is, f_embd) && read_pod(is, f_cap) && read_pod(is, f_cnt) &&
+                f_embd == n_embd && f_cap == N_EP_GPU && f_cnt >= 0 && f_cnt <= N_EP_GPU) {
+                if (read_vec(is, ep_keys_host_f16) && read_vec(is, ep_vals_host_f16) &&
+                    read_vec(is, ep_gpu_tokens) && read_vec(is, ep_gpu_utility) &&
+                    read_vec(is, ep_gpu_step)) {
+                    ep_gpu_count = f_cnt;
+                } else {
+                    std::fill(ep_keys_host_f16.begin(), ep_keys_host_f16.end(), 0);
+                    std::fill(ep_vals_host_f16.begin(), ep_vals_host_f16.end(), 0);
+                    std::fill(ep_gpu_tokens.begin(), ep_gpu_tokens.end(), -1);
+                    std::fill(ep_gpu_utility.begin(), ep_gpu_utility.end(), 0.0f);
+                    std::fill(ep_gpu_step.begin(), ep_gpu_step.end(), 0);
+                    ep_gpu_count = 0;
+                }
+            }
+        }
+        sync_episodic_to_device(true);
+    }
+
     // 3. value_head.bin (optional if missing)
     {
         std::ifstream is(base + "/value_head.bin", std::ios::binary);
@@ -1220,7 +1468,12 @@ void llama_cl_set_episodic_enabled(llama_context * ctx, bool enabled) {
     if (!ctx || !ctx->get_cl_state()) {
         return;
     }
-    ctx->get_cl_state()->params.episodic_enabled = enabled;
+    auto * cl = ctx->get_cl_state();
+    if (cl->params.episodic_enabled != enabled) {
+        ctx->synchronize();
+        cl->params.episodic_enabled = enabled;
+        cl->sync_episodic_to_device();
+    }
 }
 
 void llama_cl_set_lr(llama_context * ctx, float lr) {
@@ -1254,10 +1507,14 @@ bool llama_cl_consolidate(llama_context * ctx) {
 }
 
 int32_t llama_cl_learn_tokens(llama_context * ctx, const llama_token * tokens, int32_t n_tokens, float weight_scale) {
+    return llama_cl_learn_tokens_seq(ctx, tokens, n_tokens, weight_scale, 0);
+}
+
+int32_t llama_cl_learn_tokens_seq(llama_context * ctx, const llama_token * tokens, int32_t n_tokens, float weight_scale, llama_seq_id seq_id) {
     if (!ctx || !tokens || n_tokens < 2) {
         return 0;
     }
-    return ctx->cl_learn_tokens(tokens, n_tokens, weight_scale);
+    return ctx->cl_learn_tokens(tokens, n_tokens, weight_scale, seq_id);
 }
 
 void llama_cl_apply_episodic(llama_context * ctx, const float * h, float * logits) {

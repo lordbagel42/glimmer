@@ -230,7 +230,7 @@ struct llama_context {
     void cl_free();
     void cl_mark_need_reserve() { sched_need_reserve = true; }
     llama_continual_state * get_cl_state() const { return cl_state.get(); }
-    int32_t cl_learn_tokens(const llama_token * tokens, int32_t n_tokens, float weight_scale);
+    int32_t cl_learn_tokens(const llama_token * tokens, int32_t n_tokens, float weight_scale, llama_seq_id seq_id = 0);
 
     //
     // training

@@ -3411,7 +3411,7 @@ uint32_t llama_context::graph_max_nodes() const {
     }
 
     if (cl_state) {
-        res += 8u * (uint32_t) (cl_state->adapters.size() + 1);
+        res += 8u * (uint32_t) (cl_state->adapters.size() + 1) + 16u;
     }
 
     return res;
@@ -5717,8 +5717,8 @@ void llama_context::cl_free() {
     sched_need_reserve = true;
 }
 
-int32_t llama_context::cl_learn_tokens(const llama_token * tokens, int32_t n_tokens, float weight_scale) {
-    if (!cl_state || !tokens || n_tokens < 2) {
+int32_t llama_context::cl_learn_tokens(const llama_token * tokens, int32_t n_tokens, float weight_scale, llama_seq_id seq_id) {
+    if (!cl_state || !tokens || n_tokens < 2 || seq_id < 0 || (uint32_t) seq_id >= cparams.n_seq_max) {
         return 0;
     }
 
@@ -5768,20 +5768,20 @@ int32_t llama_context::cl_learn_tokens(const llama_token * tokens, int32_t n_tok
     const size_t n_v  = (size_t) cl_state->n_vocab;
     const uint64_t learned_before = cl_state->total_tokens_learned;
 
-    // Clear sequence 0 KV cache for clean causal replay
+    // Clear target sequence KV cache for clean causal replay
     if (memory) {
-        memory->seq_rm(0, -1, -1);
+        memory->seq_rm(seq_id, -1, -1);
     }
 
     std::vector<float> prev_logits;
     std::vector<std::vector<float>> prev_inps(n_ad);
     bool have_prev = false;
 
-    llama_seq_id seq0 = 0;
+    llama_seq_id seq_local = seq_id;
     std::vector<llama_token>  b_tok(chunk_cap);
     std::vector<llama_pos>    b_pos(chunk_cap);
     std::vector<int32_t>      b_nseq(chunk_cap, 1);
-    std::vector<llama_seq_id *> b_seq(chunk_cap, &seq0);
+    std::vector<llama_seq_id *> b_seq(chunk_cap, &seq_local);
     std::vector<int8_t>       b_log(chunk_cap, 1);
     std::vector<const float *> ptrs(n_ad, nullptr);
 
@@ -5791,7 +5791,7 @@ int32_t llama_context::cl_learn_tokens(const llama_token * tokens, int32_t n_tok
             b_tok[i] = tokens[start + i];
             b_pos[i] = start + i;
             b_nseq[i] = 1;
-            b_seq[i] = &seq0;
+            b_seq[i] = &seq_local;
             b_log[i] = 1;
         }
 
@@ -5855,6 +5855,8 @@ int32_t llama_context::cl_learn_tokens(const llama_token * tokens, int32_t n_tok
             cl_state->sync_weights_to_device();
         }
     }
+
+    cl_state->sync_episodic_to_device();
 
     return (int32_t) (cl_state->total_tokens_learned - learned_before);
 }
