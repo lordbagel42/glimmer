@@ -5,12 +5,6 @@
     "owner": "https://ampcode.com/threads/T-01a2a00f-f07d-7007-921c-780bd611d607",
     "since": "2026-12-22T23:31:00+00:00"
   },
-  "legion": {
-    "doing": "Test and deploy d68c2b0 (pinned attention mask upload) against the live build",
-    "expires": "2026-12-23T05:01:45+00:00",
-    "owner": "https://ampcode.com/threads/T-01a2a092-79d1-71cf-919b-23e33451dfca",
-    "since": "2026-12-23T03:01:45+00:00"
-  },
   "server": {
     "doing": "Fix the 1.8% slowdown of the attention mask with 6 slots",
     "expires": "2026-12-23T05:56:44+00:00",
