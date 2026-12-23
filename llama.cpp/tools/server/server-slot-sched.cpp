@@ -663,6 +663,9 @@ std::string server_prompt_cache_disk_compat(const common_params & params, uint64
 
     compat_add(buf, id_tgt);
     compat_add_file(buf, params.model.path);
+    for (const auto & shard : params.model.shards) {
+        compat_add_file(buf, shard);
+    }
     compat_add_file(buf, params.mmproj.path);
     compat_add_file(buf, params.speculative.draft.mparams.path);
     compat_add(buf, (uint8_t) id_dft.has_value());
