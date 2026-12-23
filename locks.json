@@ -10,11 +10,5 @@
     "expires": "2026-12-23T04:15:44+00:00",
     "owner": "https://ampcode.com/threads/T-01a2a092-79d1-71cf-919b-23e33451dfca",
     "since": "2026-12-23T01:45:44+00:00"
-  },
-  "server": {
-    "doing": "Keep draft branches in the KV cache between rounds, and shrink the attention mask",
-    "expires": "2026-12-23T04:32:08+00:00",
-    "owner": "https://ampcode.com/threads/T-01a2a00f-c77f-7266-8d15-d4d07b93cc93",
-    "since": "2026-12-23T01:32:08+00:00"
   }
 }
