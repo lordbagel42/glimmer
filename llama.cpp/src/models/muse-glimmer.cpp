@@ -235,6 +235,10 @@ ggml_tensor * llama_model_muse_glimmer::graph::build_attn_qsa(
     res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, far_rows, il});
     res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, far_mask, il});
 
+    // free the scores before the lists are joined, else the lists end up behind them and the attention cannot reuse that memory
+    ggml_build_forward_expand(gf, far_rows);
+    ggml_build_forward_expand(gf, far_mask);
+
     ggml_tensor * kv_rows = ggml_concat(ctx0, far_rows, inp->near_rows, 0);
     ggml_tensor * kq_mask = ggml_concat(ctx0, far_mask, inp->near_mask, 0);
     kq_mask = ggml_reshape_4d(ctx0, kq_mask, kq_mask->ne[0], n_group, 1, n_lists);
