@@ -333,7 +333,7 @@ private:
     llama_memory_bufs ctxs_bufs;
 
     // staging memory of set_input_attn_mask
-    mutable std::vector<uint8_t> mask_buf;
+    mutable ggml_backend_buffer_ptr mask_buf;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method

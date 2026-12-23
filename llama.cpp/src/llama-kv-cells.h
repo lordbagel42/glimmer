@@ -621,6 +621,20 @@ public:
         }
     }
 
+    // call f(pos, cell) for all cells of the sequence, without converting an alias
+    template <typename F> void seq_for_each(llama_seq_id seq_id, F && f) const {
+        if (const auto & al = seq_alias[seq_id]; al.src >= 0) {
+            const auto end = seq_pos_lower_bound(al.src, al.end);
+            for (auto it = seq_pos_lower_bound(al.src, al.beg); it != end; ++it) {
+                f(it->first, it->second);
+            }
+        }
+
+        for (const auto & [p, i] : seq_pos_sorted(seq_id)) {
+            f(p, i);
+        }
+    }
+
     // number of cells at the start of the list of get_seq_cells() that all sequences of the slice have, at positions below p
     uint32_t get_seq_cells_shared(const llama_kv_rows_slice & slice, llama_pos p) const {
         llama_seq_id src = slice.seq_ids.front();

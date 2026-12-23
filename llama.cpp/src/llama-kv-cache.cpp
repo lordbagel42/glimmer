@@ -1696,6 +1696,9 @@ struct args_set_input_attn_mask {
     // cell of each mask column per stream, nullptr if the columns are the cells
     const int32_t * rows;
 
+    // column of each cell, negative if it has none. nullptr if the columns are visited one by one
+    const int32_t * cols;
+
     // every token of a sequence reuses the mask row of the first one (dspark draft blocks)
     bool block_uniform;
 };
@@ -1788,6 +1791,53 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                 }
             }
 
+            // check if the token does not see a cell of its sequence at position p0
+            const auto is_masked = [&](llama_pos p0, uint32_t j) {
+                if (causal) {
+                    // mask future tokens
+                    if (p0 > p1) {
+                        return true;
+                    }
+
+                    // M-RoPE causal mask
+                    if (is_2d && p0 == p1 && cells.ext_get(j).is_2d_gt(p1_x, p1_y)) {
+                        return true;
+                    }
+                }
+
+                // apply SWA if any
+                if (swa) {
+                    // see llama_non_causal_type
+                    const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL &&
+                                         p0 >= seq_pos_min[seq_id];
+                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
+                        return true;
+                    }
+                }
+
+                return false;
+            };
+
+            // with several slots, most columns belong to other sequences - visit only the cells of this one
+            if (!alibi && !prev && args.cols) {
+                std::fill(data + idst, data + idst + n_kv, mask_drop);
+
+                cells.seq_for_each(seq_id, [&](llama_pos p0, uint32_t j) {
+                    const int32_t c = args.cols[j];
+                    if (c < 0) {
+                        return;
+                    }
+                    if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {
+                        idxs.push_back(c);
+                    }
+                    if (!is_masked(p0, j)) {
+                        data[idst + c] = mask_keep;
+                    }
+                });
+
+                continue;
+            }
+
             for (uint32_t jj = 0; jj < n_kv; ++jj) {
                 // column of the mask
                 uint32_t c = jj;
@@ -1826,31 +1876,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
                     }
                 }
 
-                if (causal) {
-                    // mask future tokens
-                    if (p0 > p1) {
-                        goto skip;
-                    }
-
-                    // M-RoPE causal mask
-                    if (is_2d) {
-                        if (p0 == p1) {
-                            const auto & p0_ext = cells.ext_get(j);
-
-                            if (p0_ext.is_2d_gt(p1_x, p1_y)) {
-                                goto skip;
-                            }
-                        }
-                    }
-                }
-
-                // apply SWA if any
-                if (swa) {
-                    // see llama_non_causal_type
-                    const bool in_span = !causal && args.hparams.non_causal_type == LLAMA_NON_CAUSAL_TYPE_SWA_FULL && p0 >= seq_pos_min[seq_id];
-                    if (!in_span && llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)) {
-                        goto skip;
-                    }
+                if (is_masked(p0, j)) {
+                    goto skip;
                 }
 
                 if (alibi) {
@@ -1963,6 +1990,16 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         //const int64_t t_start = ggml_time_us();
 
+        std::vector<int32_t> cols;
+        if (rows && n_stream == 1 && n_shared == 0 && n_swa == 0 && ubatch->n_seqs_unq > 1) {
+            cols.assign(v_cells[0].size(), -1);
+            for (int64_t c = 0; c < n_kv; ++c) {
+                if (rows[c] >= 0) {
+                    cols[rows[c]] = c;
+                }
+            }
+        }
+
         const args_set_input_attn_mask args = {
             /*.hparams          =*/ hparams,
             /*.ubatch           =*/ ubatch,
@@ -1974,6 +2011,7 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.n_stream         =*/ n_stream,
             /*.n_tps            =*/ n_tps,
             /*.rows             =*/ rows,
+            /*.cols             =*/ cols.empty() ? nullptr : cols.data(),
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
 
@@ -1983,8 +2021,22 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
 
         void * data = dst->data;
         if (!direct) {
-            mask_buf.resize(n_row * n_tokens);
-            data = mask_buf.data();
+            // the previous graph can still use the mask and the staging memory
+            if (attn_mask.backend) {
+                ggml_backend_synchronize(attn_mask.backend);
+            }
+
+            const size_t size = n_row * n_tokens;
+            if (!mask_buf || ggml_backend_buffer_get_size(mask_buf.get()) < size) {
+                auto * dev  = attn_mask.backend ? ggml_backend_get_device(attn_mask.backend) : nullptr;
+                auto * buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+
+                mask_buf.reset();
+                mask_buf.reset(
+                    ggml_backend_buft_alloc_buffer(buft ? buft : ggml_backend_cpu_buffer_type(), size + size / 2));
+                GGML_ASSERT(mask_buf && "failed to allocate the staging memory of the mask");
+            }
+            data = ggml_backend_buffer_get_base(mask_buf.get());
         }
 
         if (dst->type == GGML_TYPE_F16) {
@@ -1993,15 +2045,11 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             set_input_attn_mask_impl<float>(args, (float *) data, causal_attn);
         }
 
-        if (!direct) {
-            if (attn_mask.backend) {
-                // the previous graph can still use the memory
-                ggml_backend_synchronize(attn_mask.backend);
-            }
-
-            if (n_shared > 0) {
-                ggml_backend_tensor_memset(dst, 0, 0, ggml_nbytes(dst));
-            }
+        if (!direct && n_shared == 0) {
+            // the graph waits for the upload, the CPU does not
+            ggml_backend_tensor_set_async(attn_mask.backend, dst, data, 0, ggml_nbytes(dst));
+        } else if (!direct) {
+            ggml_backend_tensor_memset(dst, 0, 0, ggml_nbytes(dst));
             ggml_backend_tensor_set_2d(dst, data, n_shared * ggml_element_size(dst), n_row, n_tokens, dst->nb[1],
                                        n_row);
         }
