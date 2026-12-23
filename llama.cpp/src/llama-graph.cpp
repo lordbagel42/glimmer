@@ -4252,7 +4252,7 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         }
 
         if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && inp->self_attn_mask.rows &&
-            cparams.offload_kqv && !cparams.pipeline_parallel) {
+            cparams.offload_kqv && !cparams.pipeline_parallel && !getenv("GLIMMER_MASK_HOST")) {
             for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
                 ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
                 if (ggml_backend_get_device(backend) == dev) {
