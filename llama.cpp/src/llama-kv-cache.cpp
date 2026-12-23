@@ -1921,20 +1921,30 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
         cells.get_seq_cells(get_kv_rows_slices(*ubatch, n_slices, n_swa, swa_type), data, n_rows);
     }
 
+    // the columns at the start of the mask that no token masks
+    int64_t n_shared = 0;
+
+    if (attn_mask.rows && attn_mask.rows->buffer && attn_mask.rows->ne[1] == 1 && n_swa == 0 && !hparams.use_alibi) {
+        const llama_pos p_min = *std::min_element(ubatch->pos, ubatch->pos + ubatch->n_tokens);
+
+        n_shared = v_cells[0].get_seq_cells_shared(get_kv_rows_slices(*ubatch, 1, n_swa, swa_type)[0], p_min);
+    }
+
     // the mask is left unallocated when the graph only stores K/V without attending
     if (attn_mask.raw && attn_mask.raw->buffer) {
         ggml_tensor * dst = attn_mask.raw;
-        const int32_t * rows = attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data : nullptr;
+        const int32_t * rows =
+            attn_mask.rows && attn_mask.rows->buffer ? (const int32_t *) attn_mask.rows->data + n_shared : nullptr;
 
         const uint32_t n_tokens = ubatch->n_tokens;
 
-        const int64_t n_kv     = dst->ne[0];
+        const int64_t n_kv     = dst->ne[0] - n_shared;
         const int64_t n_stream = dst->ne[3]; // num streams in the current ubatch
 
-        GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+        GGML_ASSERT(attn_mask.backend || ggml_backend_buffer_is_host(dst->buffer));
 
         if (rows) {
-            GGML_ASSERT(attn_mask.rows->ne[0] == n_kv && attn_mask.rows->ne[1] == n_stream);
+            GGML_ASSERT(attn_mask.rows->ne[0] == dst->ne[0] && attn_mask.rows->ne[1] == n_stream);
         }
 
         GGML_ASSERT(n_tokens%n_stream == 0);
@@ -1967,10 +1977,33 @@ void llama_kv_cache::set_input_attn_mask(const llm_attn_mask & attn_mask, const 
             /*.block_uniform    =*/ attn_mask.block_uniform,
         };
 
+        // the shared columns can be most of the cache - compute only the other ones
+        const bool   direct = n_shared == 0 && !attn_mask.backend;
+        const size_t n_row  = n_kv * ggml_element_size(dst);
+
+        void * data = dst->data;
+        if (!direct) {
+            mask_buf.resize(n_row * n_tokens);
+            data = mask_buf.data();
+        }
+
         if (dst->type == GGML_TYPE_F16) {
-            set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) dst->data, causal_attn);
+            set_input_attn_mask_impl<ggml_fp16_t>(args, (ggml_fp16_t *) data, causal_attn);
         } else {
-            set_input_attn_mask_impl<float>(args, (float *) dst->data, causal_attn);
+            set_input_attn_mask_impl<float>(args, (float *) data, causal_attn);
+        }
+
+        if (!direct) {
+            if (attn_mask.backend) {
+                // the previous graph can still use the memory
+                ggml_backend_synchronize(attn_mask.backend);
+            }
+
+            if (n_shared > 0) {
+                ggml_backend_tensor_memset(dst, 0, 0, ggml_nbytes(dst));
+            }
+            ggml_backend_tensor_set_2d(dst, data, n_shared * ggml_element_size(dst), n_row, n_tokens, dst->nb[1],
+                                       n_row);
         }
 
         //const int64_t t_end = ggml_time_us();

@@ -621,6 +621,30 @@ public:
         }
     }
 
+    // number of cells at the start of the list of get_seq_cells() that all sequences of the slice have, at positions below p
+    uint32_t get_seq_cells_shared(const llama_kv_rows_slice & slice, llama_pos p) const {
+        llama_seq_id src = slice.seq_ids.front();
+
+        if (slice.seq_ids.size() == 1) {
+            seq_materialize(src);
+        } else if (!get_alias_src(slice, src)) {
+            return 0;
+        }
+
+        const auto beg = seq_pos_lower_bound(src, slice.p_min);
+
+        for (const llama_seq_id s : slice.seq_ids) {
+            if (s != src) {
+                if (beg != seq_pos[src].cend() && seq_alias[s].beg > beg->first) {
+                    return 0;
+                }
+                p = std::min(p, seq_alias[s].end);
+            }
+        }
+
+        return std::max<int64_t>(0, std::distance(beg, seq_pos_lower_bound(src, p)));
+    }
+
     // the minimum position of sequence seq_id currently present in any of the cells
     // return -1 if the sequence is not present
     llama_pos seq_pos_min(llama_seq_id seq_id) const {

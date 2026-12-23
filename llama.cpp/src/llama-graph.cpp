@@ -4241,6 +4241,27 @@ llm_graph_input_attn_kv_iswa * llm_graph_context::build_attn_inp_kv_iswa() const
         inp->self_v_idxs = mctx_cur->get_base()->build_input_v_idxs(ctx0, ubatch);
 
         inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur->get_base(), ubatch, cparams);
+
+        // keep the mask on the device if a single one computes all layers, so that only its last columns are uploaded
+        ggml_backend_dev_t dev = model.dev_layer(0);
+        for (int il = 1; il < n_layer; ++il) {
+            if (model.dev_layer(il) != dev) {
+                dev = nullptr;
+                break;
+            }
+        }
+
+        if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && inp->self_attn_mask.rows &&
+            cparams.offload_kqv && !cparams.pipeline_parallel) {
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_get_device(backend) == dev) {
+                    inp->self_attn_mask.backend = backend;
+                    ggml_backend_sched_set_tensor_backend(sched, inp->self_attn_mask.raw, backend);
+                    break;
+                }
+            }
+        }
     }
 
     {
