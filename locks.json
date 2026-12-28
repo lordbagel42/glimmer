@@ -4,11 +4,5 @@
     "expires": "2026-12-23T01:31:00+00:00",
     "owner": "https://ampcode.com/threads/T-01a2a00f-f07d-7007-921c-780bd611d607",
     "since": "2026-12-22T23:31:00+00:00"
-  },
-  "legion": {
-    "doing": "Restore Glimmer setup after OS reinstall: rebuild CUDA runtime, models, verify server",
-    "expires": "2026-12-28T07:22:47+00:00",
-    "owner": "https://ampcode.com/threads/T-01a2ba9f-95c8-7249-ba01-7de418a63d27",
-    "since": "2026-12-28T03:22:47+00:00"
   }
 }
