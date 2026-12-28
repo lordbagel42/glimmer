@@ -6,9 +6,9 @@
     "since": "2026-12-22T23:31:00+00:00"
   },
   "legion": {
-    "doing": "Diagnose garbage output and slowness from Glimmer-CL, A/B test",
-    "expires": "2026-12-25T07:12:02+00:00",
-    "owner": "https://ampcode.com/threads/T-01a2ab2c-d679-742c-906d-47f361bbcd59",
-    "since": "2026-12-25T03:12:02+00:00"
+    "doing": "Restore Glimmer setup after OS reinstall: rebuild CUDA runtime, models, verify server",
+    "expires": "2026-12-28T07:22:47+00:00",
+    "owner": "https://ampcode.com/threads/T-01a2ba9f-95c8-7249-ba01-7de418a63d27",
+    "since": "2026-12-28T03:22:47+00:00"
   }
 }
