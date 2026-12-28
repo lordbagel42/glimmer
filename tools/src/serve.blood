@@ -104,7 +104,18 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
     ]
     env.append_move(prose_env(prose)?)
 
+    // Keep the embeddings on the CPU, and the last OFFLOAD_LAYERS target layers too when VRAM is short.
+    let offload: u64 = try {
+        std.num.parse_u64(setting("OFFLOAD_LAYERS", "0"))?
+    } catch {
+        e => fail Stop { message: "OFFLOAD_LAYERS must be a number" },
+    }
+    if offload > 52 { fail Stop { message: "OFFLOAD_LAYERS must be 52 or less" } }
     let args: Vec<str> = ["--fit", "off", "--model", model, "-ot", "token_embd.weight=CPU"]
+    for i in 0..offload {
+        let layer = 52 - offload + i
+        args.append_move(["-ot", "blk\\.$layer\\.=CPU"])
+    }
     args.append_move(move vision_args)
     args.append_move(move draft_args)
     args.append_move([

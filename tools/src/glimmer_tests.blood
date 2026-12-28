@@ -27,6 +27,16 @@ test "an empty setting means the default, but an empty DRAFT_LEARN turns learnin
     }
 }
 
+test "OFFLOAD_LAYERS offloads the last target layers to the CPU" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("OFFLOAD_LAYERS", "2")
+        let launch = plan_launch("/g")?
+        assert has_pair(launch.args, "-ot", "token_embd.weight=CPU")
+        assert has_pair(launch.args, "-ot", "blk\\.51\\.=CPU")
+        assert has_pair(launch.args, "-ot", "blk\\.50\\.=CPU")
+    }
+}
+
 test "DRAFT=off starts without the drafter" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("DRAFT", "off")

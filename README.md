@@ -103,6 +103,7 @@ DFLASH2_TREE_MAX_NODES=0 tools/glimmer start    # disable speculative tree (line
 DRAFT=off tools/glimmer start                   # no drafter: slower decode, saves the drafter's VRAM
 DRAFT_LEARN= tools/glimmer start                # fixed drafter that does not learn
 KV_GLOBAL=q4_1 tools/glimmer start              # slightly higher global KV precision
+OFFLOAD_LAYERS=1 tools/glimmer start            # move the last target layers to the CPU when VRAM is short
 IMAGE_MAX_TOKENS=256 tools/glimmer start        # faster CPU vision at lower detail
 ```
 
