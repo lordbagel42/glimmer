@@ -73,10 +73,11 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
         files.push(projector.clone())
     }
 
-    // The GPU has no room for the drafter next to the GPU projector.
+    // The GPU has no room for the drafter next to the GPU projector. DRAFT=off runs without a drafter,
+    // for a GPU that has no room for it next to the target weights.
     let draft_args: Vec<str> = []
-    if vision != "gpu" {
-        let draft = setting("DRAFT", "models/dflash-Muse-Glimmer-1.5-30B-iq2ffn-q3k-q4sel-fr80k.gguf")
+    let draft = setting("DRAFT", "models/dflash-Muse-Glimmer-1.5-30B-iq2ffn-q3k-q4sel-fr80k.gguf")
+    if vision != "gpu" && draft != "off" {
         files.push(draft.clone())
         draft_args.append_move([
             "--spec-draft-model", draft,

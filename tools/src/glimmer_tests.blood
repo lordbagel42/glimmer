@@ -27,6 +27,16 @@ test "an empty setting means the default, but an empty DRAFT_LEARN turns learnin
     }
 }
 
+test "DRAFT=off starts without the drafter" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("DRAFT", "off")
+        let launch = plan_launch("/g")?
+        assert !launch.args.contains("--spec-draft-model")
+        assert !launch.args.contains("--spec-draft-learn")
+        assert launch.files.len() == 3
+    }
+}
+
 test "GPU vision starts without the drafter" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("VISION", "gpu")
