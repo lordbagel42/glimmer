@@ -50,10 +50,12 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
     // The slots share one pool of CTX tokens (--kv-unified). The DFlash2 tree has 16 nodes when 1 slot
     // is active, and the server divides the nodes when more slots are active.
     let ctx = setting("CTX", "262144")
-    let kv_global = setting("KV_GLOBAL", "q4_1")
+    let kv_global = setting("KV_GLOBAL", "q4_0")
     let kv_swa_k = setting("KV_SWA_K", "q8_0")
     let kv_swa_v = setting("KV_SWA_V", "q8_0")
-    let tree_nodes = setting("DFLASH2_TREE_MAX_NODES", "16")
+    let draft_kv_k = setting("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K", "q4_0")
+    let draft_kv_v = setting("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V", "q4_0")
+    let tree_nodes = setting("DFLASH2_TREE_MAX_NODES", "24")
     let prose = setting("PROSE_MODE", "smart")
     let vision = setting("VISION", "cpu")
     let model = setting("MODEL", "models/Muse-Glimmer-1.5-30B-Uncensored-IQ2_S-fd15-imat-fused.gguf")
@@ -99,8 +101,12 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
 
     let env: Vec<str> = [
         "GGML_CUDA_GRAPH_OPT=1",
+        "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K=$draft_kv_k",
+        "LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V=$draft_kv_v",
         "DFLASH2_TREE_MAX_NODES=$tree_nodes",
-        "DFLASH2_TREE_NODES_4=${setting("DFLASH2_TREE_NODES_4", "4")}",
+        "DFLASH2_TREE_NODES_2=${setting("DFLASH2_TREE_NODES_2", "16")}",
+        "DFLASH2_TREE_NODES_3=${setting("DFLASH2_TREE_NODES_3", "10")}",
+        "DFLASH2_TREE_NODES_4=${setting("DFLASH2_TREE_NODES_4", "8")}",
     ]
     env.append_move(prose_env(prose)?)
 
@@ -111,11 +117,12 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
         e => fail Stop { message: "OFFLOAD_LAYERS must be a number" },
     }
     if offload > 52 { fail Stop { message: "OFFLOAD_LAYERS must be 52 or less" } }
-    let args: Vec<str> = ["--fit", "off", "--model", model, "-ot", "token_embd.weight=CPU"]
+    let overrides: Vec<str> = ["token_embd.weight=CPU"]
     for i in 0..offload {
         let layer = 52 - offload + i
-        args.append_move(["-ot", "blk\\.$layer\\.=CPU"])
+        overrides.push("blk\\.$layer\\.=CPU")
     }
+    let args: Vec<str> = ["--fit", "off", "--model", model, "-ot", std.text.join(overrides, ",")]
     args.append_move(move vision_args)
     args.append_move(move draft_args)
     args.append_move([
@@ -127,8 +134,8 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
         "--cpu-mask", setting("CPU_MASK", "0x5555"),
         "--ctx-size", ctx.clone(),
         "--batch-size", setting("BATCH", "512"),
-        "--ubatch-size", setting("UBATCH", "256"),
-        "--parallel", setting("PARALLEL", "4"),
+        "--ubatch-size", setting("UBATCH", "128"),
+        "--parallel", setting("PARALLEL", "3"),
         "--kv-unified",
         "--flash-attn", "on",
         "--cache-type-k", kv_global.clone(),

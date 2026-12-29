@@ -9,9 +9,16 @@ test "the default launch has the drafter, CPU vision and the smart prose mode" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         let launch = plan_launch("/g")?
         assert has_pair(launch.args, "--ctx-size", "262144")
+        assert has_pair(launch.args, "--cache-type-k", "q4_0")
+        assert has_pair(launch.args, "--cache-type-k-swa", "q8_0")
+        assert has_pair(launch.args, "--ubatch-size", "128")
+        assert has_pair(launch.args, "--parallel", "3")
         assert has_pair(launch.args, "--spec-draft-learn", ".draft-learn")
         assert launch.args.contains("--no-mmproj-offload")
         assert launch.env.contains("DFLASH2_FSD_TOP_P=0.82")
+        assert launch.env.contains("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K=q4_0")
+        assert launch.env.contains("DFLASH2_TREE_MAX_NODES=24")
+        assert launch.env.contains("DFLASH2_TREE_NODES_3=10")
         // The vocabulary rows are optional: this file system does not have the file.
         assert !launch.args.contains("--spec-draft-vocab-rows")
     }
@@ -31,9 +38,7 @@ test "OFFLOAD_LAYERS offloads the last target layers to the CPU" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.Test.set("OFFLOAD_LAYERS", "2")
         let launch = plan_launch("/g")?
-        assert has_pair(launch.args, "-ot", "token_embd.weight=CPU")
-        assert has_pair(launch.args, "-ot", "blk\\.51\\.=CPU")
-        assert has_pair(launch.args, "-ot", "blk\\.50\\.=CPU")
+        assert has_pair(launch.args, "-ot", "token_embd.weight=CPU,blk\\.50\\.=CPU,blk\\.51\\.=CPU")
     }
 }
 
