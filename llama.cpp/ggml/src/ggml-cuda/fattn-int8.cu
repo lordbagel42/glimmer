@@ -536,8 +536,8 @@ static fa8_layout fa8_get_layout(const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
 
     // Allocate dynamically from ctx.pool() so quantized MMA FlashAttention needs 0 MiB of static F16 extra buffer.
-    // Cap pool usage to 80 MiB (~140K live rows at n_head_kv=2); larger prompts fall back to zero-extra quantized MMA.
-    static constexpr size_t FA8_MAX_POOL_BYTES = 80ull * 1024 * 1024;
+    // Cap pool usage to 48 MiB (~80K live rows at n_head_kv=2); larger prompts fall back to zero-extra quantized MMA.
+    static constexpr size_t FA8_MAX_POOL_BYTES = 48ull * 1024 * 1024;
 
     fa8_layout layout;
     layout.njobs        = (Q->ne[1] + FA8_NWARPS - 1) / FA8_NWARPS * K->ne[2];
