@@ -2100,6 +2100,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             auto & result = *dp.result;
 
+            const int32_t n_embd_lattice = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
@@ -2162,7 +2163,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     if (pos >= n_block_tokens) {
                         return;
                     }
-                    const float * row    = lattice + (size_t) (beg + pos) * n_embd_dec;
+                    const float * row    = lattice + (size_t) (beg + pos) * n_embd_lattice;
                     const float * scores = row + top_k + (size_t) node_cand_k[u] * top_k;
                     const llama_token t1 = tree[u].token;
                     const llama_token t0 = tree[u].parent >= 0 ? tree[tree[u].parent].token : p_end > 0 ? (*ptoks)[p_end - 1] : LLAMA_TOKEN_NULL;
@@ -2308,7 +2309,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     st.nodes.resize(tree.size());
                     st.lattice.resize(n_block_tokens * n_row);
                     for (int32_t i = 1; i < n_block_tokens; ++i) {
-                        std::copy_n(lattice + (size_t) (beg + i) * n_embd_dec, n_row, st.lattice.data() + i * n_row);
+                        std::copy_n(lattice + (size_t) (beg + i) * n_embd_lattice, n_row, st.lattice.data() + i * n_row);
                     }
                 }
 
@@ -2340,16 +2341,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 // Strata lookup-chain (propose_after): extend branch 0 to exact 32-node mmq_few (ncg=4) bucket!
                 // Marked lossless_only=true so fuzzy FSD never amplifies history copies.
+                const int32_t cur_tree_sz = (int32_t) tree.size();
                 if (use_suffix_drafter && allow_suffix_skip && !result.empty() &&
-                    n_active_draft == 1 && dp.n_max >= params.n_max && (int32_t) tree.size() == 16 && suffix_cap_global >= 31) {
+                    n_active_draft == 1 && dp.n_max >= params.n_max &&
+                    (cur_tree_sz == 16 || cur_tree_sz == 24) && suffix_cap_global >= 31) {
+                    const int32_t extra_n = 32 - cur_tree_sz;
                     int32_t extra_buf[16];
                     auto & sd = suffix_drafters[seq_id];
-                    const int ek = sd.propose_after(result.data(), (int) result.size(), 16, extra_buf);
+                    const int ek = sd.propose_after(result.data(), (int) result.size(), extra_n, extra_buf);
                     const int esrc  = sd.last_source();
                     const int emlen = sd.last_match();
-                    if (ek == 16 && ((esrc == 1 && emlen >= 6) || (esrc >= 2 && emlen >= 4))) {
+                    if (ek == extra_n && ((esrc == 1 && emlen >= 6) || (esrc >= 2 && emlen >= 4))) {
                         int32_t leaf = cur_u;
-                        for (int ei = 0; ei < 16; ++ei) {
+                        for (int ei = 0; ei < extra_n; ++ei) {
                             const int32_t nu = (int32_t) tree.size();
                             tree[leaf].children.push_back(nu);
                             tree.push_back({ extra_buf[ei], leaf, tree[leaf].depth + 1, 0, { 0 }, {}, true });
@@ -2378,7 +2382,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
-                const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+                const float * row = lattice + (size_t) (beg + i) * n_embd_lattice;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 

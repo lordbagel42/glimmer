@@ -50,6 +50,9 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     } else if (has_selector) {
         variant = VARIANT_DFLASH2;
         ml.get_key(LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, hparams.dflash_softcap_post, false);
+        if (hparams.dflash_selector_top_k > 0) {
+            hparams.n_embd_nextn_impl = hparams.dflash_selector_top_k * (hparams.dflash_selector_top_k + 1);
+        }
     } else if (has_lilicorr) {
         variant = VARIANT_LILICORR;
         load_hparams_lilicorr(ml);

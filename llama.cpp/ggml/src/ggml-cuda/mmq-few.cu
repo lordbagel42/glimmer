@@ -55,7 +55,7 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
 
 // These types use the decoders of mmq-lut.cuh, the MMAs of 128 values add up in integers. The MUL_MAT_ID quantizer has no src1 layout for this.
 static constexpr __host__ __device__ bool mmq_few_use_lut(const ggml_type type, const bool has_ids) {
-    return !has_ids && (type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S);
+    return !has_ids && (type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S);
 }
 
 // Q4_K and Q5_K also need the src1 sums for their mins.
@@ -70,7 +70,7 @@ static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const 
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
 // F8_E4M3: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
 static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
+    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
 // A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
@@ -102,7 +102,9 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
 static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool has_ids, const bool fp4) {
     int lut_bytes = type == GGML_TYPE_IQ2_XS ? 512*8 : (type == GGML_TYPE_IQ2_XXS ? 256*8 : (type == GGML_TYPE_IQ3_S ? 512*4 : 0));
     if (mmq_few_use_lut(type, has_ids)) {
-        lut_bytes = type == GGML_TYPE_IQ2_XS ? sizeof(mmq_lut_src0<GGML_TYPE_IQ2_XS>::lut_t) : sizeof(mmq_lut_src0<GGML_TYPE_IQ3_S>::lut_t);
+        lut_bytes = type == GGML_TYPE_IQ2_XXS ? sizeof(mmq_lut_src0<GGML_TYPE_IQ2_XXS>::lut_t) :
+                    type == GGML_TYPE_IQ2_XS  ? sizeof(mmq_lut_src0<GGML_TYPE_IQ2_XS>::lut_t)  :
+                                                sizeof(mmq_lut_src0<GGML_TYPE_IQ3_S>::lut_t);
     }
     return MMQ_FEW_NWARPS*mmq_few_nstages(type)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4)) + lut_bytes;
 }
@@ -110,7 +112,7 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
 static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type, const int ncg) {
     if (ncg != 2) {
-        return ncg > 2 && mmq_few_use_lut(type, false);
+        return ncg > 2 && ncg <= 4 && mmq_few_use_lut(type, false);
     }
     return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
            type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
@@ -1978,7 +1980,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_IQ4_NL: return 4;
         case GGML_TYPE_Q6_K:   return 4;
         case GGML_TYPE_Q8_0:   return 5;
-        case GGML_TYPE_IQ2_XXS: return 4;
+        case GGML_TYPE_IQ2_XXS: return 1;
         case GGML_TYPE_IQ2_XS: return 1;
         case GGML_TYPE_IQ3_S:  return 2;
         case GGML_TYPE_IQ4_XS: return 6;

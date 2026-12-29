@@ -2134,7 +2134,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    const bool is_embd = ubatch.embd != nullptr || ubatch.embd_row != nullptr;
+    auto * res = get_gf_res_prev(is_embd);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -3421,8 +3422,8 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+llm_graph_result * llama_context::get_gf_res_prev(bool is_embd) {
+    return gf_res_prev[is_embd ? 2 : (n_outputs > 0 ? 1 : 0)].get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -4889,7 +4890,8 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = get_gf_res_prev();
+            const bool is_embd = ubatch.embd != nullptr || ubatch.embd_row != nullptr;
+            auto * res = get_gf_res_prev(is_embd);
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 

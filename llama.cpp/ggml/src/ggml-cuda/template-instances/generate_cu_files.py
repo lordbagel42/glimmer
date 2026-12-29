@@ -11,7 +11,7 @@ HEAD_SIZES_V_OVERRIDE = {576: 512, 320: 256, 192: 128}
 TYPES_KV = ["GGML_TYPE_F16", "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1", "GGML_TYPE_Q8_0", "GGML_TYPE_BF16", "GGML_TYPE_F8_E4M3"]
 
 # For few Q columns the MMA kernel reads q4_1 and q8_0 data in blocks of 32 values, for these head sizes only.
-TYPES_KV_MMA = ["GGML_TYPE_F16", "GGML_TYPE_Q4_1", "GGML_TYPE_Q8_0"]
+TYPES_KV_MMA = ["GGML_TYPE_F16", "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_Q8_0"]
 HEAD_SIZES_KQ_MMA_QUANT = [64, 128, 256]
 
 # The tile kernel reads q4_0 and q8_0 data in blocks of 32 values.

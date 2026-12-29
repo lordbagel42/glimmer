@@ -161,14 +161,16 @@ __launch_bounds__(wide_tile::nrows / MMQ_WIDE_NROWS * WARP_SIZE, 1) static __glo
         const auto load_x = [&](const int iu) {
 #        pragma unroll
             for (int c0 = 0; c0 < MMQ_WIDE_NROWS * wide_tile::nchunks; c0 += WARP_SIZE) {
-                const int       c   = c0 + threadIdx.x;
-                const int       i   = c / wide_tile::nchunks;
-                const int       ic  = c % wide_tile::nchunks;
-                const uintptr_t src = (uintptr_t) (row_ptr(i) + int64_t(iu) * sizeof(block_t));
-                // The chunks with data of the block, they are inside the allocation, which ggml aligns and pads to 128 bytes.
-                if (16 * ic < int(src % 16) + int(sizeof(block_t))) {
-                    cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(xs_warp + i * wide_tile::stride + 16 * ic),
-                                      (const void *) (src - src % 16 + 16 * ic));
+                const int c = c0 + threadIdx.x;
+                if (c < MMQ_WIDE_NROWS * wide_tile::nchunks) {
+                    const int       i   = c / wide_tile::nchunks;
+                    const int       ic  = c % wide_tile::nchunks;
+                    const uintptr_t src = (uintptr_t) (row_ptr(i) + int64_t(iu) * sizeof(block_t));
+                    // The chunks with data of the block, they are inside the allocation, which ggml aligns and pads to 128 bytes.
+                    if (16 * ic < int(src % 16) + int(sizeof(block_t))) {
+                        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(xs_warp + i * wide_tile::stride + 16 * ic),
+                                          (const void *) (src - src % 16 + 16 * ic));
+                    }
                 }
             }
         };
@@ -408,7 +410,9 @@ void ggml_cuda_mul_mat_q_wide(ggml_backend_cuda_context & ctx,
                                 stride_col, (int) src1->ne[1]);
     }
 
-    if (src0->type == GGML_TYPE_IQ2_XS) {
+    if (src0->type == GGML_TYPE_IQ2_XXS) {
+        launch_mul_mat_q_wide<GGML_TYPE_IQ2_XXS>(ctx, src0, src1_q.get(), dst);
+    } else if (src0->type == GGML_TYPE_IQ2_XS) {
         launch_mul_mat_q_wide<GGML_TYPE_IQ2_XS>(ctx, src0, src1_q.get(), dst);
     } else {
         launch_mul_mat_q_wide<GGML_TYPE_IQ3_S>(ctx, src0, src1_q.get(), dst);
@@ -423,7 +427,7 @@ bool ggml_cuda_should_use_mmq_wide(const ggml_tensor * src0,
     return false;
 #    endif  // GGML_CUDA_FORCE_CUBLAS
     // only measured on Ada Lovelace
-    if (cc != GGML_CUDA_CC_ADA_LOVELACE || (src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ3_S)) {
+    if (cc != GGML_CUDA_CC_ADA_LOVELACE || (src0->type != GGML_TYPE_IQ2_XXS && src0->type != GGML_TYPE_IQ2_XS && src0->type != GGML_TYPE_IQ3_S)) {
         return false;
     }
     if (ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo <

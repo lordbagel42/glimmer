@@ -752,13 +752,15 @@ static bool ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(const int cc, const g
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    const bool compiled = (GGML_CUDA_FA_Q4_1_Q4_1 && K->type == GGML_TYPE_Q4_1 && V->type == GGML_TYPE_Q4_1) ||
+    const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
+                          (GGML_CUDA_FA_Q4_1_Q4_1 && K->type == GGML_TYPE_Q4_1 && V->type == GGML_TYPE_Q4_1) ||
                           (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
 
-    // sparse attention and K/V row lists are only implemented for FP16 data
+    // flash_attn_load_tile_dequant supports KV_indirection (kv_rows) natively on Turing+;
+    // enabling it avoids reserving/converting a 256 MiB F16 K/V copy at 256K context.
     return compiled && GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc) &&
-        (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) && V->ne[0] == Q->ne[0] && Q->ne[1] <= 64 &&
-        dst->src[5] == nullptr && !ggml_flash_attn_ext_bias_is_indexed(dst) && ggml_get_op_params_i32(dst, 4) <= 0;
+        (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) && V->ne[0] == Q->ne[0] && Q->ne[1] <= 256 &&
+        !ggml_flash_attn_ext_bias_is_indexed(dst) && ggml_get_op_params_i32(dst, 4) <= 0;
 }
 
 template <ggml_type type_K, ggml_type type_V>
@@ -783,6 +785,12 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     const ggml_tensor * V = dst->src[2];
 
     if (ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+        if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
+            if (K->type == GGML_TYPE_Q4_0) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_head_size_quant<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                return;
+            }
+        }
         if constexpr (GGML_CUDA_FA_Q4_1_Q4_1) {
             if (K->type == GGML_TYPE_Q4_1) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_head_size_quant<GGML_TYPE_Q4_1, GGML_TYPE_Q4_1>(ctx, dst);

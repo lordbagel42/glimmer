@@ -819,10 +819,13 @@ static __global__ void rms_norm_mul_rope(
         for (int channel = blockIdx.y; channel < nchannels; channel += gridDim.y) {
             const T * xc = x + sample*s03 + channel*s02 + row*s01;
 
-            const uint32_t mul_row     = fastmodulo(row,     mul_nrows_packed);
-            const uint32_t mul_channel = fastmodulo(channel, mul_nchannels_packed);
-            const uint32_t mul_sample  = fastmodulo(sample,  mul_nsamples_packed);
-            const float * mulc = mul + mul_sample*mul_s03 + mul_channel*mul_s02 + mul_row*mul_s01;
+            const float * mulc = nullptr;
+            if (mul != nullptr) {
+                const uint32_t mul_row     = fastmodulo(row,     mul_nrows_packed);
+                const uint32_t mul_channel = fastmodulo(channel, mul_nchannels_packed);
+                const uint32_t mul_sample  = fastmodulo(sample,  mul_nsamples_packed);
+                mulc = mul + mul_sample*mul_s03 + mul_channel*mul_s02 + mul_row*mul_s01;
+            }
 
             float tmp = 0.0f;
 
@@ -852,8 +855,8 @@ static __global__ void rms_norm_mul_rope(
                     ix1 = i0 + 1;
                 }
 
-                const float x0 = scale * ggml_cuda_cast<float>(xc[ix0]) * mulc[fastmodulo(ix0, mul_ncols_packed)];
-                const float x1 = scale * ggml_cuda_cast<float>(xc[ix1]) * mulc[fastmodulo(ix1, mul_ncols_packed)];
+                const float x0 = scale * ggml_cuda_cast<float>(xc[ix0]) * (mulc ? mulc[fastmodulo(ix0, mul_ncols_packed)] : 1.0f);
+                const float x1 = scale * ggml_cuda_cast<float>(xc[ix1]) * (mulc ? mulc[fastmodulo(ix1, mul_ncols_packed)] : 1.0f);
 
                 if (i0 >= n_dims) {
                     dstc[ix0] = ggml_cuda_cast<D>(x0);
@@ -955,14 +958,14 @@ static void rms_norm_mul_rope_cuda(
 void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * out) {
     const ggml_tensor * x = rms_norm->src[0];
-    const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * mul_src = mul ? (mul->src[0] == rms_norm ? mul->src[1] : mul->src[0]) : nullptr;
 
     float eps = 0.0f;
     memcpy(&eps, rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
     GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16);
-    GGML_ASSERT(mul_src->type == GGML_TYPE_F32);
+    GGML_ASSERT(mul_src == nullptr || mul_src->type == GGML_TYPE_F32);
     GGML_ASSERT(rope->type == x->type);
 
     void *          dst_d           = rope->data;
@@ -1017,11 +1020,21 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     const int64_t s02 = x->nb[2] / ts0;
     const int64_t s03 = x->nb[3] / ts0;
 
-    const size_t ts_mul = ggml_type_size(mul_src->type);
-    GGML_ASSERT(mul_src->nb[0] == ts_mul);
-    const int64_t mul_s01 = mul_src->nb[1] / ts_mul;
-    const int64_t mul_s02 = mul_src->nb[2] / ts_mul;
-    const int64_t mul_s03 = mul_src->nb[3] / ts_mul;
+    int64_t mul_s01 = 0, mul_s02 = 0, mul_s03 = 0;
+    uint32_t mul_ne0 = 1, mul_ne1 = 1, mul_ne2 = 1, mul_ne3 = 1;
+    const float * mul_d = nullptr;
+    if (mul_src != nullptr) {
+        const size_t ts_mul = ggml_type_size(mul_src->type);
+        GGML_ASSERT(mul_src->nb[0] == ts_mul);
+        mul_s01 = mul_src->nb[1] / ts_mul;
+        mul_s02 = mul_src->nb[2] / ts_mul;
+        mul_s03 = mul_src->nb[3] / ts_mul;
+        mul_ne0 = mul_src->ne[0];
+        mul_ne1 = mul_src->ne[1];
+        mul_ne2 = mul_src->ne[2];
+        mul_ne3 = mul_src->ne[3];
+        mul_d   = (const float *) mul_src->data;
+    }
 
     const size_t ts_dst = ggml_type_size(rope->type);
     const int64_t s1 = rope->nb[1] / ts_dst;
@@ -1033,8 +1046,8 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     auto launch = [&](const auto * x_d, auto * dst_t) {
         rms_norm_mul_rope_cuda(x_d, dst_t,
             x->ne[0], x->ne[1], x->ne[2], x->ne[3], s01, s02, s03, s1, s2, s3, eps,
-            (const float *) mul_src->data, mul_s01, mul_s02, mul_s03,
-            mul_src->ne[0], mul_src->ne[1], mul_src->ne[2], mul_src->ne[3],
+            mul_d, mul_s01, mul_s02, mul_s03,
+            mul_ne0, mul_ne1, mul_ne2, mul_ne3,
             n_dims, pos, freq_scale, freq_base, ext_factor, attn_factor, corr_dims,
             freq_factors, sections, row_indices, set_rows_stride, is_neox, is_mrope, is_imrope, stream);
     };

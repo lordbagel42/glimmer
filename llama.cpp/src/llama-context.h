@@ -310,7 +310,7 @@ public:
     void set_raw_logits(bool value);
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    llm_graph_result * get_gf_res_prev(bool is_embd = false);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -498,8 +498,8 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Separate arenas give token-no-output (e.g. DFlash2 draft), output, and embd/inject batches distinct CUDA graph cache keys.
+    std::array<llm_graph_result_ptr, 3> gf_res_prev;
 
     bool raw_logits = false; // see llama_set_raw_logits()
     llm_graph_result_ptr gf_res_reserve;

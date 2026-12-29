@@ -45,6 +45,16 @@ static __device__ __forceinline__ int fa8_token(const int k) {
 }
 
 // The values [4t, 4t + 4) and [16 + 4t, 16 + 4t + 4) of a block of 32.
+static __device__ __forceinline__ void fa8_dequantize(const block_q4_0 * b, const int t, float * x) {
+    const float d = __half2float(b->d);
+#    pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int q = b->qs[4 * t + i];
+        x[i]        = float((q & 0x0F) - 8) * d;
+        x[4 + i]    = float((q >> 4)   - 8) * d;
+    }
+}
+
 static __device__ __forceinline__ void fa8_dequantize(const block_q4_1 * b, const int t, float * x) {
     const float2 dm = __half22float2(b->dm);
 #    pragma unroll
@@ -525,14 +535,16 @@ static fa8_layout fa8_get_layout(const ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
 
-    const ggml_cuda_flash_attn_ext_f16_extra_data extra = ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, true, true);
+    // Allocate dynamically from ctx.pool() so quantized MMA FlashAttention needs 0 MiB of static F16 extra buffer.
+    // Cap pool usage to 80 MiB (~140K live rows at n_head_kv=2); larger prompts fall back to zero-extra quantized MMA.
+    static constexpr size_t FA8_MAX_POOL_BYTES = 80ull * 1024 * 1024;
 
     fa8_layout layout;
     layout.njobs        = (Q->ne[1] + FA8_NWARPS - 1) / FA8_NWARPS * K->ne[2];
     layout.nchunks      = dst->src[5]->ne[0] / FA8_NTOK;
     layout.nbytes_KV    = sizeof(fa8_chunk) * layout.nchunks * K->ne[2];
     layout.nbytes_slice = GGML_PAD(size_t(Q->ne[1] * Q->ne[2]) * (FA8_D * sizeof(half) + sizeof(float2)), 128);
-    layout.nbytes_extra = extra.end - extra.K;
+    layout.nbytes_extra = FA8_MAX_POOL_BYTES;
     return layout;
 }
 
@@ -564,17 +576,31 @@ void ggml_cuda_flash_attn_ext_int8(ggml_backend_cuda_context & ctx, ggml_tensor 
     memcpy(&scale, dst->op_params, sizeof(float));
 
     const int64_t nrows = Q->ne[1] * Q->ne[2];
-    char *        extra = (char *) ggml_cuda_flash_attn_ext_get_f16_extra_data(dst, true, true).K;
+    const size_t  need_bytes = layout.nbytes_KV + size_t(nslices) * layout.nbytes_slice;
+    ggml_cuda_pool_alloc<char> pool_buf(ctx.pool(), need_bytes);
+    char *        extra = pool_buf.get();
     fa8_chunk *   KV    = (fa8_chunk *) extra;
     float2 *      meta  = (float2 *) (extra + layout.nbytes_KV);
     half2 *       parts = (half2 *) (meta + nslices * nrows);
 
     const ggml_cuda_kernel_launch_params params_pack(dim3(layout.nchunks, K->ne[2], 1), dim3(FA8_NTHREAD, 1, 1), 0,
                                                      ctx.stream());
-    ggml_cuda_kernel_launch(
-        K->type == GGML_TYPE_Q4_1 ? flash_attn_int8_pack<block_q4_1> : flash_attn_int8_pack<block_q8_0>, params_pack,
-        (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
-        (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
+    if (K->type == GGML_TYPE_Q4_0) {
+        ggml_cuda_kernel_launch(
+            flash_attn_int8_pack<block_q4_0>, params_pack,
+            (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
+            (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
+    } else if (K->type == GGML_TYPE_Q4_1) {
+        ggml_cuda_kernel_launch(
+            flash_attn_int8_pack<block_q4_1>, params_pack,
+            (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
+            (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
+    } else {
+        ggml_cuda_kernel_launch(
+            flash_attn_int8_pack<block_q8_0>, params_pack,
+            (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
+            (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
+    }
 
     CUDA_SET_SHARED_MEMORY_LIMIT(flash_attn_int8, FA8_NSTAGES * sizeof(fa8_stage));
     const ggml_cuda_kernel_launch_params params(dim3(layout.njobs, nslices, 1), dim3(WARP_SIZE, FA8_NWARPS, 1),
@@ -603,7 +629,7 @@ bool ggml_cuda_flash_attn_ext_should_use_int8(const int cc, const ggml_tensor * 
         Q->ne[1] <= FA8_NWARPS) {
         return false;
     }
-    if (K->type != V->type || (K->type != GGML_TYPE_Q4_1 && K->type != GGML_TYPE_Q8_0)) {
+    if (K->type != V->type || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q4_1 && K->type != GGML_TYPE_Q8_0)) {
         return false;
     }
     if (K->ne[0] != FA8_D || V->ne[0] != FA8_D || Q->ne[2] != K->ne[2] * FA8_NHEADS || Q->ne[3] != 1 ||

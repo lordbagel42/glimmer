@@ -1001,12 +1001,53 @@ struct llm_graph_params {
                 return false;
             }
 
-            // check that the outputs are the same for all samplers
+            // check that the outputs and owning samplers are the same for all rows
+            // (speculative tree branches inherit their owning slot's sampler via shared root seq_ids)
             const bool single_seq0_sampler = samplers.size() == 1 && samplers.count(0);
+            auto resolve_owners = [&](const llama_ubatch & ub) {
+                std::unordered_map<llama_seq_id, llama_seq_id> smap;
+                for (const auto & [sid, _] : samplers) {
+                    smap[sid] = sid;
+                }
+                for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                    if (ub.n_seq_id[i] <= 1) {
+                        continue;
+                    }
+                    llama_seq_id owner = -1;
+                    for (int32_t s = 0; s < ub.n_seq_id[i]; ++s) {
+                        if (samplers.count(ub.seq_id[i][s])) {
+                            owner = ub.seq_id[i][s];
+                            break;
+                        }
+                    }
+                    if (owner >= 0) {
+                        for (int32_t s = 0; s < ub.n_seq_id[i]; ++s) {
+                            smap[ub.seq_id[i][s]] = owner;
+                        }
+                    }
+                }
+                return smap;
+            };
+            std::unordered_map<llama_seq_id, llama_seq_id> map_a;
+            std::unordered_map<llama_seq_id, llama_seq_id> map_b;
+            if (!single_seq0_sampler) {
+                map_a = resolve_owners(ubatch);
+                map_b = resolve_owners(other.ubatch);
+            }
             for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i] != other.ubatch.output[i] ||
-                    (!single_seq0_sampler && ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0])) {
+                if (ubatch.output[i] != other.ubatch.output[i]) {
                     return false;
+                }
+                if (!single_seq0_sampler && ubatch.output[i]) {
+                    const llama_seq_id raw_a = ubatch.seq_id[i][0];
+                    const llama_seq_id raw_b = other.ubatch.seq_id[i][0];
+                    const auto ia = map_a.find(raw_a);
+                    const auto ib = map_b.find(raw_b);
+                    const llama_seq_id own_a = ia != map_a.end() ? ia->second : raw_a;
+                    const llama_seq_id own_b = ib != map_b.end() ? ib->second : raw_b;
+                    if (own_a != own_b) {
+                        return false;
+                    }
                 }
             }
         }

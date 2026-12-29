@@ -11,6 +11,18 @@
 // vmax: the largest grid value times the largest scale, stored as 127. d_scale: the factor of the block scale d.
 template <ggml_type type_src0> struct mmq_lut_src0;
 
+template <> struct mmq_lut_src0<GGML_TYPE_IQ2_XXS> {
+    typedef block_iq2_xxs  block_t;
+    static constexpr float vmax    = 43.0f * 31.0f;
+    static constexpr float d_scale = 0.125f * vmax / 127.0f;
+
+    // Bits 0-1 of a nibble are the level of the value, bit 2 is set for a negative value. vals has the positive (x) and the negative (y) values.
+    struct lut_t {
+        uint32_t sel[256];
+        uint2    vals[16];
+    };
+};
+
 template <> struct mmq_lut_src0<GGML_TYPE_IQ2_XS> {
     typedef block_iq2_xs   block_t;
     static constexpr float vmax    = 43.0f * 31.0f;
@@ -55,6 +67,26 @@ static __device__ __forceinline__ uint32_t mmq_lut_signs(uint32_t signs) {
     return signs << 2;
 }
 
+static __device__ __forceinline__ void mmq_lut_init(mmq_lut_src0<GGML_TYPE_IQ2_XXS>::lut_t * lut, const int i) {
+    if (i < 256) {
+        const uint64_t grid = iq2xxs_grid[i];  // bytes 8, 25, 43
+        uint32_t       sel  = 0;
+#    pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sel |= (uint32_t) ((grid >> (8 * j + 4)) & 0x3) << (4 * j);
+        }
+        lut->sel[i] = sel;
+    }
+
+    if (i < 16) {
+        const int v0 = mmq_lut_value<GGML_TYPE_IQ2_XXS>(8, i);
+        const int v1 = mmq_lut_value<GGML_TYPE_IQ2_XXS>(25, i);
+        const int v2 = mmq_lut_value<GGML_TYPE_IQ2_XXS>(43, i);
+        lut->vals[i] =
+            make_uint2(v0 | (v1 << 8) | (v2 << 16), (-v0 & 0xFF) | ((-v1 & 0xFF) << 8) | ((-v2 & 0xFF) << 16));
+    }
+}
+
 static __device__ __forceinline__ void mmq_lut_init(mmq_lut_src0<GGML_TYPE_IQ2_XS>::lut_t * lut, const int i) {
     const uint64_t grid = iq2xs_grid[i];  // bytes 8, 25, 43
     uint32_t       sel  = 0;
@@ -91,6 +123,20 @@ static __device__ __forceinline__ void mmq_lut_init(mmq_lut_src0<GGML_TYPE_IQ3_S
         }
         lut->vals[i] = vals;
     }
+}
+
+static __device__ __forceinline__ void mmq_lut_decode(const block_iq2_xxs *                          bx,
+                                                      const mmq_lut_src0<GGML_TYPE_IQ2_XXS>::lut_t * lut,
+                                                      const int                                      s,
+                                                      int &                                          lo,
+                                                      int &                                          hi) {
+    const int      t     = threadIdx.x % 4;
+    const uint8_t  q     = ((const uint8_t *) (bx->qs + 4 * s))[t];
+    const uint32_t aux32 = (uint32_t) bx->qs[4 * s + 2] | ((uint32_t) bx->qs[4 * s + 3] << 16);
+    const uint32_t sel   = lut->sel[q] | mmq_lut_signs((aux32 >> (7 * t)) & 0x7F);
+    const uint2    vals  = lut->vals[aux32 >> 28];
+    lo                   = __byte_perm(vals.x, vals.y, sel);
+    hi                   = __byte_perm(vals.x, vals.y, sel >> 16);
 }
 
 // The A fragments of lane (g, t) for sub-block s of a block: the values [8t, 8t + 4) in lo and [8t + 4, 8t + 8) in hi, src1 has the same order.
