@@ -4,5 +4,11 @@
     "expires": "2026-12-23T01:31:00+00:00",
     "owner": "https://ampcode.com/threads/T-01a2a00f-f07d-7007-921c-780bd611d607",
     "since": "2026-12-22T23:31:00+00:00"
+  },
+  "legion": {
+    "doing": "test wake lock without VRAM exhaustion",
+    "expires": "2026-12-29T03:41:54+00:00",
+    "owner": "https://ampcode.com/threads/T-01a2bfa7-de95-7096-a4aa-f04ce07a1b3b",
+    "since": "2026-12-29T03:11:54+00:00"
   }
 }
