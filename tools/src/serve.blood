@@ -25,7 +25,7 @@ priv fn prose_env(mode: str) -> Vec<str> needs { std.sys.Env } fails { Stop } {
     let defaults: Vec<(str, str)> = match mode {
         "smart" => [
             ("DFLASH2_TREE_TEMP", "1.00"),
-            ("DFLASH2_TREE_TYP_ALPHA", "0.50"),
+            ("DFLASH2_TREE_TYP_ALPHA", "0.00"),
             ("DFLASH2_FSD_BETA", "5.0"),
             ("DFLASH2_FSD_MIN_P", "0.15"),
             ("DFLASH2_FSD_TOP_P", "0.82"),
@@ -85,6 +85,7 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
             "--spec-draft-model", draft,
             "--spec-type", "draft-dflash2",
             "--spec-draft-n-max", setting("DRAFT_N_MAX", "15"),
+            "--spec-draft-n-ubatch", setting("DRAFT_UBATCH", "32"),
             "--spec-draft-ngl", "99",
             "--spec-draft-sampling", setting("DRAFT_SAMPLING", "probabilistic"),
         ])
