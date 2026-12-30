@@ -74,6 +74,32 @@ static __device__ __forceinline__ void fa8_dequantize(const block_q8_0 * b, cons
     }
 }
 
+template <typename block_t>
+static __device__ __forceinline__ void fa8_dequantize_sub32(const block_t * ptr, const int sub, const int t, float * x) {
+    fa8_dequantize(ptr + sub, t, x);
+}
+
+template <>
+__device__ __forceinline__ void fa8_dequantize_sub32<block_iq2_kv>(const block_iq2_kv * ptr, const int sub, const int t, float * x) {
+    const block_iq2_kv * b = ptr + (sub >> 1);
+    const int base = (sub & 1) * 8;
+    const float d     = __half2float(b->d);
+    const float d_in  = d * IQ2_KV_C_INNER;
+    const float d_out = d * IQ2_KV_C_OUTER;
+    const uint8_t p0  = b->qs[base + t];
+    const uint8_t p1  = b->qs[base + 4 + t];
+#    pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c0 = (p0 >> (2 * i)) & 3;
+        const float m0 = ((c0 ^ (c0 >> 1)) & 1) ? d_in : d_out;
+        x[i] = (c0 & 2) ? m0 : -m0;
+
+        const int c1 = (p1 >> (2 * i)) & 3;
+        const float m1 = ((c1 ^ (c1 >> 1)) & 1) ? d_in : d_out;
+        x[4 + i] = (c1 & 2) ? m1 : -m1;
+    }
+}
+
 static __device__ __forceinline__ float fa8_quad_max(float x) {
     x = fmaxf(x, __shfl_xor_sync(0xFFFFFFFF, x, 1));
     return fmaxf(x, __shfl_xor_sync(0xFFFFFFFF, x, 2));
@@ -98,7 +124,7 @@ static __device__ __forceinline__ void fa8_quantize(const float * x, const float
     }
 }
 
-template <typename block_t>
+template <typename block_K_t, typename block_V_t>
 __launch_bounds__(FA8_NTHREAD, 1) static __global__ void flash_attn_int8_pack(const char *    K_ptr,
                                                                               const char *    V_ptr,
                                                                               const int32_t * rows_ptr,
@@ -117,15 +143,15 @@ __launch_bounds__(FA8_NTHREAD, 1) static __global__ void flash_attn_int8_pack(co
     fa8_chunk *   dst = dst_ptr + int64_t(blockIdx.y) * gridDim.x + blockIdx.x;
     const int64_t row = max(rows_ptr[int64_t(blockIdx.x) * FA8_NTOK + token], 0);
 
-    const block_t * K = (const block_t *) (K_ptr + row * nb11 + blockIdx.y * nb12);
-    const block_t * V = (const block_t *) (V_ptr + row * nb21 + blockIdx.y * nb22);
+    const block_K_t * K = (const block_K_t *) (K_ptr + row * nb11 + blockIdx.y * nb12);
+    const block_V_t * V = (const block_V_t *) (V_ptr + row * nb21 + blockIdx.y * nb22);
 
     float xK[32];
     float xV[32];
 #    pragma unroll
     for (int i = 0; i < 4; ++i) {
-        fa8_dequantize(K + i, t, xK + 8 * i);
-        fa8_dequantize(V + i, t, xV + 8 * i);
+        fa8_dequantize_sub32(K, i, t, xK + 8 * i);
+        fa8_dequantize_sub32(V, i, t, xV + 8 * i);
     }
     float2 amax = make_float2(warp_reduce_max(fa8_abs_max(xK)), warp_reduce_max(fa8_abs_max(xV)));
     if (lane == 0) {
@@ -531,20 +557,52 @@ struct fa8_layout {
     size_t nbytes_extra;  // behind the data of dst, the f16 K/V of the f16 kernel would be there
 };
 
+static size_t fa8_max_pool_bytes(const size_t min_needed) {
+    static constexpr size_t FA8_BASE_POOL_BYTES = 48ull * 1024 * 1024;
+    static constexpr size_t FA8_CAP_POOL_BYTES  = 448ull * 1024 * 1024;
+    static constexpr size_t FA8_VRAM_MARGIN     = 96ull * 1024 * 1024;
+
+    static const size_t env_override = []() -> size_t {
+        const char * s = getenv("GGML_CUDA_FA8_MAX_POOL_MB");
+        if (s != nullptr && atoi(s) > 0) {
+            return size_t(atoi(s)) * 1024ull * 1024ull;
+        }
+        return 0;
+    }();
+    if (env_override > 0) {
+        return env_override;
+    }
+
+    if (min_needed <= FA8_BASE_POOL_BYTES) {
+        return FA8_BASE_POOL_BYTES;
+    }
+
+    // Lazily probe free VRAM once when a long prompt actually needs >48 MiB.
+    // On tight on-GPU KV configs this stays at 48 MiB; with mapped-host global KV it scales up to 384 MiB (~360K tokens).
+    static const size_t dynamic_cap = []() -> size_t {
+        size_t free_bytes = 0, total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return FA8_BASE_POOL_BYTES;
+        }
+        if (free_bytes <= FA8_VRAM_MARGIN + FA8_BASE_POOL_BYTES) {
+            return FA8_BASE_POOL_BYTES;
+        }
+        return std::min<size_t>(FA8_CAP_POOL_BYTES, free_bytes - FA8_VRAM_MARGIN);
+    }();
+    return dynamic_cap;
+}
+
 static fa8_layout fa8_get_layout(const ggml_tensor * dst) {
     const ggml_tensor * Q = dst->src[0];
     const ggml_tensor * K = dst->src[1];
-
-    // Allocate dynamically from ctx.pool() so quantized MMA FlashAttention needs 0 MiB of static F16 extra buffer.
-    // Cap pool usage to 48 MiB (~80K live rows at n_head_kv=2); larger prompts fall back to zero-extra quantized MMA.
-    static constexpr size_t FA8_MAX_POOL_BYTES = 48ull * 1024 * 1024;
 
     fa8_layout layout;
     layout.njobs        = (Q->ne[1] + FA8_NWARPS - 1) / FA8_NWARPS * K->ne[2];
     layout.nchunks      = dst->src[5]->ne[0] / FA8_NTOK;
     layout.nbytes_KV    = sizeof(fa8_chunk) * layout.nchunks * K->ne[2];
     layout.nbytes_slice = GGML_PAD(size_t(Q->ne[1] * Q->ne[2]) * (FA8_D * sizeof(half) + sizeof(float2)), 128);
-    layout.nbytes_extra = FA8_MAX_POOL_BYTES;
+    layout.nbytes_extra = fa8_max_pool_bytes(layout.nbytes_KV + layout.nbytes_slice);
     return layout;
 }
 
@@ -585,19 +643,29 @@ void ggml_cuda_flash_attn_ext_int8(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     const ggml_cuda_kernel_launch_params params_pack(dim3(layout.nchunks, K->ne[2], 1), dim3(FA8_NTHREAD, 1, 1), 0,
                                                      ctx.stream());
-    if (K->type == GGML_TYPE_Q4_0) {
+    if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
         ggml_cuda_kernel_launch(
-            flash_attn_int8_pack<block_q4_0>, params_pack,
+            flash_attn_int8_pack<block_q4_0, block_q4_0>, params_pack,
             (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
             (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
-    } else if (K->type == GGML_TYPE_Q4_1) {
+    } else if (K->type == GGML_TYPE_Q4_1 && V->type == GGML_TYPE_Q4_1) {
         ggml_cuda_kernel_launch(
-            flash_attn_int8_pack<block_q4_1>, params_pack,
+            flash_attn_int8_pack<block_q4_1, block_q4_1>, params_pack,
+            (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
+            (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
+    } else if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
+        ggml_cuda_kernel_launch(
+            flash_attn_int8_pack<block_q8_0, block_q8_0>, params_pack,
+            (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
+            (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
+    } else if (K->type == GGML_TYPE_IQ2_KV && V->type == GGML_TYPE_IQ2_KV) {
+        ggml_cuda_kernel_launch(
+            flash_attn_int8_pack<block_iq2_kv, block_iq2_kv>, params_pack,
             (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
             (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
     } else {
         ggml_cuda_kernel_launch(
-            flash_attn_int8_pack<block_q8_0>, params_pack,
+            flash_attn_int8_pack<block_q4_0, block_iq2_kv>, params_pack,
             (const char *) K->data, (const char *) V->data, (const int32_t *) kv_rows->data, KV, (int64_t) K->nb[1],
             (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
     }
@@ -629,7 +697,12 @@ bool ggml_cuda_flash_attn_ext_should_use_int8(const int cc, const ggml_tensor * 
         Q->ne[1] <= FA8_NWARPS) {
         return false;
     }
-    if (K->type != V->type || (K->type != GGML_TYPE_Q4_0 && K->type != GGML_TYPE_Q4_1 && K->type != GGML_TYPE_Q8_0)) {
+    const bool kv_ok = (K->type == GGML_TYPE_Q4_0   && V->type == GGML_TYPE_Q4_0)   ||
+                       (K->type == GGML_TYPE_Q4_1   && V->type == GGML_TYPE_Q4_1)   ||
+                       (K->type == GGML_TYPE_Q8_0   && V->type == GGML_TYPE_Q8_0)   ||
+                       (K->type == GGML_TYPE_IQ2_KV && V->type == GGML_TYPE_IQ2_KV) ||
+                       (K->type == GGML_TYPE_Q4_0   && V->type == GGML_TYPE_IQ2_KV);
+    if (!kv_ok) {
         return false;
     }
     if (K->ne[0] != FA8_D || V->ne[0] != FA8_D || Q->ne[2] != K->ne[2] * FA8_NHEADS || Q->ne[3] != 1 ||

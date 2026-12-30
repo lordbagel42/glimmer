@@ -8,10 +8,17 @@ HEAD_SIZES_KQ = [40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576]
 # DKQ -> DV override for asymmetric head dims.
 HEAD_SIZES_V_OVERRIDE = {576: 512, 320: 256, 192: 128}
 
-TYPES_KV = ["GGML_TYPE_F16", "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1", "GGML_TYPE_Q8_0", "GGML_TYPE_BF16", "GGML_TYPE_F8_E4M3"]
+TYPES_KV = ["GGML_TYPE_F16", "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1", "GGML_TYPE_Q8_0", "GGML_TYPE_BF16", "GGML_TYPE_F8_E4M3", "GGML_TYPE_IQ2_KV"]
 
-# For few Q columns the MMA kernel reads q4_1 and q8_0 data in blocks of 32 values, for these head sizes only.
-TYPES_KV_MMA = ["GGML_TYPE_F16", "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_Q8_0"]
+# For few Q columns the MMA kernel reads quantized K/V data in blocks, for these head sizes only.
+TYPES_KV_MMA = [
+    ("GGML_TYPE_F16", "GGML_TYPE_F16"),
+    ("GGML_TYPE_Q4_0", "GGML_TYPE_Q4_0"),
+    ("GGML_TYPE_Q4_1", "GGML_TYPE_Q4_1"),
+    ("GGML_TYPE_Q8_0", "GGML_TYPE_Q8_0"),
+    ("GGML_TYPE_IQ2_KV", "GGML_TYPE_IQ2_KV"),
+    ("GGML_TYPE_Q4_0", "GGML_TYPE_IQ2_KV"),
+]
 HEAD_SIZES_KQ_MMA_QUANT = [64, 128, 256]
 
 # The tile kernel reads q4_0 and q8_0 data in blocks of 32 values.
@@ -93,16 +100,15 @@ for type_k in TYPES_KV:
         with open(f"fattn-vec-instance-{get_short_name(type_k)}-{get_short_name(type_v)}.cu", "w") as f:
             f.write(SOURCE_FATTN_VEC.format(type_k=type_k, type_v=type_v))
 
-for type_kv in TYPES_KV_MMA:
-    type_k = type_kv
-    type_v = type_kv
+for type_k, type_v in TYPES_KV_MMA:
+    is_f16 = (type_k == "GGML_TYPE_F16" and type_v == "GGML_TYPE_F16")
     for ncols in [8, 16, 32, 64]:
         for ncols2 in [1, 2, 4, 8, 16, 32]:
             if ncols2 > ncols:
                 continue
             ncols1 = ncols // ncols2
-            head_sizes_kq = HEAD_SIZES_KQ if type_kv == "GGML_TYPE_F16" else HEAD_SIZES_KQ_MMA_QUANT
-            if type_kv != "GGML_TYPE_F16" and ncols2 > 8:
+            head_sizes_kq = HEAD_SIZES_KQ if is_f16 else HEAD_SIZES_KQ_MMA_QUANT
+            if not is_f16 and ncols2 > 8:
                 continue
             with open(f"fattn-mma-f16-instance-{get_short_name(type_k)}-{get_short_name(type_v)}-ncols1_{ncols1}-ncols2_{ncols2}.cu", "w") as f:
                 f.write(SOURCE_FATTN_MMA_START)

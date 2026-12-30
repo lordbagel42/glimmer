@@ -186,6 +186,58 @@ static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, b
     y->d = sumq2 > 0 ? sumqx/sumq2 : d;
 }
 
+static __device__ void quantize_f32_iq2_kv_block(const float * __restrict__ x, block_iq2_kv * __restrict__ y) {
+    float sum_sq = 0.0f;
+#pragma unroll
+    for (int j = 0; j < QK_IQ2_KV; ++j) {
+        sum_sq += x[j] * x[j];
+    }
+
+    const float sigma = sqrtf(sum_sq * (1.0f / (float) QK_IQ2_KV));
+    if (sigma == 0.0f) {
+        y->d = 0.0f;
+#pragma unroll
+        for (int b = 0; b < QK_IQ2_KV / 4; ++b) {
+            y->qs[b] = 0;
+        }
+        return;
+    }
+
+    const float thresh = IQ2_KV_THRESH * sigma;
+    float num = 0.0f;
+    float den = 0.0f;
+
+#pragma unroll
+    for (int b = 0; b < QK_IQ2_KV / 4; ++b) {
+        uint8_t packed = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float w = x[4 * b + l];
+            uint8_t q;
+            float c;
+            if (w < -thresh) {
+                q = 0;
+                c = -IQ2_KV_C_OUTER;
+            } else if (w < 0.0f) {
+                q = 1;
+                c = -IQ2_KV_C_INNER;
+            } else if (w < thresh) {
+                q = 2;
+                c = IQ2_KV_C_INNER;
+            } else {
+                q = 3;
+                c = IQ2_KV_C_OUTER;
+            }
+            num += w * c;
+            den += c * c;
+            packed |= (uint8_t) (q << (2 * l));
+        }
+        y->qs[b] = packed;
+    }
+
+    y->d = den > 0.0f ? num / den : 0.0f;
+}
+
 // Wrapper functions for cpy.cu compatibility
 static __device__ void cpy_blck_f32_q4_0(const char * cxi, char * cdsti) {
     quantize_f32_q4_0_block((const float *)cxi, (block_q4_0 *)cdsti);
@@ -209,6 +261,10 @@ static __device__ void cpy_blck_f32_q8_0(const char * cxi, char * cdsti) {
 
 static __device__ void cpy_blck_f32_iq4_nl(const char * cxi, char * cdsti) {
     quantize_f32_iq4_nl_block((const float *)cxi, (block_iq4_nl *)cdsti);
+}
+
+static __device__ void cpy_blck_f32_iq2_kv(const char * cxi, char * cdsti) {
+    quantize_f32_iq2_kv_block((const float *)cxi, (block_iq2_kv *)cdsti);
 }
 
 template<typename src_t, typename dst_t>

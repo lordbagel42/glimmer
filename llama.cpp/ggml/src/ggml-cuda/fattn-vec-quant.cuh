@@ -99,6 +99,46 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_f8_e4m3(
     return sum;
 }
 
+template <int D, int nthreads>
+static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_iq2_kv(
+    const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
+
+    const block_iq2_kv * K_iq2 = (const block_iq2_kv *) K_c;
+    GGML_UNUSED(Q_q8);
+    GGML_UNUSED(Q_ds_v);
+
+    float sum = 0.0f;
+
+#pragma unroll
+    for (int k_KQ_0 = 0; k_KQ_0 < D; k_KQ_0 += nthreads*4) {
+        const int i = k_KQ_0 + (threadIdx.x % nthreads)*4;
+        const int ib = i / QK_IQ2_KV;
+        const uint8_t packed = K_iq2[ib].qs[(i % QK_IQ2_KV) >> 2];
+        const float d     = __half2float(K_iq2[ib].d);
+        const float d_in  = d * IQ2_KV_C_INNER;
+        const float d_out = d * IQ2_KV_C_OUTER;
+
+        float kv[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int c = (packed >> (2 * l)) & 3;
+            const float mag = ((c ^ (c >> 1)) & 1) ? d_in : d_out;
+            kv[l] = (c & 2) ? mag : -mag;
+        }
+
+#ifdef V_DOT2_F32_F16_AVAILABLE
+        const float2 q0 = __half22float2(((const half2 *) Q_v)[k_KQ_0/(2*nthreads) + 0]);
+        const float2 q1 = __half22float2(((const half2 *) Q_v)[k_KQ_0/(2*nthreads) + 1]);
+#else
+        const float2 q0 = ((const float2 *) Q_v)[k_KQ_0/(2*nthreads) + 0];
+        const float2 q1 = ((const float2 *) Q_v)[k_KQ_0/(2*nthreads) + 1];
+#endif // V_DOT2_F32_F16_AVAILABLE
+        sum += kv[0]*q0.x + kv[1]*q0.y + kv[2]*q1.x + kv[3]*q1.y;
+    }
+
+    return sum;
+}
+
 template<int D, int nthreads>
 static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_q4_0(
     const char * GGML_CUDA_RESTRICT K_c, const void * GGML_CUDA_RESTRICT Q_v, const int * GGML_CUDA_RESTRICT Q_q8, const void * GGML_CUDA_RESTRICT Q_ds_v) {
@@ -490,6 +530,8 @@ constexpr __device__ vec_dot_KQ_t get_vec_dot_KQ() {
         return vec_dot_fattn_vec_KQ_bf16<D, nthreads>;
     } else if constexpr (type_K == GGML_TYPE_F8_E4M3) {
         return vec_dot_fattn_vec_KQ_f8_e4m3<D, nthreads>;
+    } else if constexpr (type_K == GGML_TYPE_IQ2_KV) {
+        return vec_dot_fattn_vec_KQ_iq2_kv<D, nthreads>;
     } else {
         static_assert(type_K == -1, "bad type");
         return nullptr;
@@ -514,6 +556,8 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
         return dequantize_V_bf16<float, ne>;
     } else if constexpr (type_V == GGML_TYPE_F8_E4M3) {
         return dequantize_V_f8_e4m3<T, ne>;
+    } else if constexpr (type_V == GGML_TYPE_IQ2_KV) {
+        return dequantize_V_iq2_kv<T, ne>;
     } else {
         static_assert(type_V == -1, "bad type");
         return nullptr;

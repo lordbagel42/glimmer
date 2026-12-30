@@ -108,6 +108,9 @@ typedef sycl::half2 ggml_half2;
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
 
+#define QI_IQ2_KV (QK_IQ2_KV / 32)
+#define QR_IQ2_KV 1
+
 #define QI_TQ1_0 (QK_K / 32)
 #define QR_TQ1_0 1
 
@@ -208,6 +211,18 @@ typedef struct {
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
+// 2-bit symmetric Lloyd-Max Gaussian quantizer for Hadamard-rotated KV cache:
+// 2 bits/element packed 4/byte: 0 -> -1.5104176*d, 1 -> -0.4527800*d, 2 -> +0.4527800*d, 3 -> +1.5104176*d
+#define QK_IQ2_KV 64
+#define IQ2_KV_C_INNER 0.4527800f
+#define IQ2_KV_C_OUTER 1.5104176f
+#define IQ2_KV_THRESH  0.9815988f
+typedef struct {
+    ggml_half d;                // RMS/LS scale
+    uint8_t qs[QK_IQ2_KV / 4];  // 2 bits per element (4 per byte, LSB first)
+} block_iq2_kv;
+static_assert(sizeof(block_iq2_kv) == sizeof(ggml_half) + QK_IQ2_KV / 4, "wrong iq2_kv block size/padding");
 
 #define QK4_0 32
 typedef struct {

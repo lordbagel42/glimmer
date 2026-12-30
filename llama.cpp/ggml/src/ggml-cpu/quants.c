@@ -71,6 +71,10 @@ void quantize_row_f8_e4m3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
     quantize_row_f8_e4m3_ref(x, y, k);
 }
 
+void quantize_row_iq2_kv(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_iq2_kv_ref(x, (block_iq2_kv *) y, k);
+}
+
 //
 // 2-6 bit quantization in super-blocks
 //
@@ -402,6 +406,39 @@ void ggml_vec_dot_f8_e4m3_f32_generic(int n, float * GGML_RESTRICT s, size_t bs,
     for (; pos < n; ++pos) {
         sumf += ggml_table_f32_f8_e4m3[x[pos].bits] * y[pos];
     }
+    *s = sumf;
+}
+
+void ggml_vec_dot_iq2_kv_f32(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_IQ2_KV == 0);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    static const float grid[4] = { -IQ2_KV_C_OUTER, -IQ2_KV_C_INNER, IQ2_KV_C_INNER, IQ2_KV_C_OUTER };
+
+    const block_iq2_kv * GGML_RESTRICT x = vx;
+    const float * GGML_RESTRICT y = vy;
+
+    const int nb = n / QK_IQ2_KV;
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        float bsum = 0.0f;
+        for (int b = 0; b < QK_IQ2_KV / 4; ++b) {
+            const uint8_t packed = x[i].qs[b];
+            const float * yb = y + i * QK_IQ2_KV + 4 * b;
+            bsum += grid[(packed >> 0) & 3] * yb[0]
+                  + grid[(packed >> 2) & 3] * yb[1]
+                  + grid[(packed >> 4) & 3] * yb[2]
+                  + grid[(packed >> 6) & 3] * yb[3];
+        }
+        sumf += d * bsum;
+    }
+
     *s = sumf;
 }
 

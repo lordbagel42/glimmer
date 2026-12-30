@@ -51,6 +51,23 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
     v.y = (c1 - 1) * d;
 }
 
+static __device__ __forceinline__ float iq2_kv_centroid(const int c) {
+    // 0 -> -1.5104176f, 1 -> -0.4527800f, 2 -> +0.4527800f, 3 -> +1.5104176f
+    const float mag = ((c ^ (c >> 1)) & 1) ? IQ2_KV_C_INNER : IQ2_KV_C_OUTER;
+    return (c & 2) ? mag : -mag;
+}
+
+static __device__ __forceinline__ void dequantize_iq2_kv(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_iq2_kv * x = (const block_iq2_kv *) vx;
+
+    const float d = x[ib].d;
+    const uint8_t packed = x[ib].qs[iqs >> 2];
+    const int shift0 = (iqs & 3) * 2;
+
+    v.x = iq2_kv_centroid((packed >> shift0) & 3) * d;
+    v.y = iq2_kv_centroid((packed >> (shift0 + 2)) & 3) * d;
+}
+
 static __device__ __forceinline__ int tq1_0_symbol(const block_tq1_0 * x, const int e) {
     constexpr int pow3[5] = {1, 3, 9, 27, 81};
     int b;

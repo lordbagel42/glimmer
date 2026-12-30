@@ -752,9 +752,11 @@ static bool ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(const int cc, const g
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
 
-    const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0 && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) ||
-                          (GGML_CUDA_FA_Q4_1_Q4_1 && K->type == GGML_TYPE_Q4_1 && V->type == GGML_TYPE_Q4_1) ||
-                          (GGML_CUDA_FA_Q8_0_Q8_0 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0);
+    const bool compiled = (GGML_CUDA_FA_Q4_0_Q4_0     && K->type == GGML_TYPE_Q4_0   && V->type == GGML_TYPE_Q4_0)   ||
+                          (GGML_CUDA_FA_Q4_1_Q4_1     && K->type == GGML_TYPE_Q4_1   && V->type == GGML_TYPE_Q4_1)   ||
+                          (GGML_CUDA_FA_Q8_0_Q8_0     && K->type == GGML_TYPE_Q8_0   && V->type == GGML_TYPE_Q8_0)   ||
+                          (GGML_CUDA_FA_IQ2_KV_IQ2_KV && K->type == GGML_TYPE_IQ2_KV && V->type == GGML_TYPE_IQ2_KV) ||
+                          (GGML_CUDA_FA_Q4_0_IQ2_KV   && K->type == GGML_TYPE_Q4_0   && V->type == GGML_TYPE_IQ2_KV);
 
     // flash_attn_load_tile_dequant supports KV_indirection (kv_rows) natively on Turing+;
     // enabling it avoids reserving/converting a 256 MiB F16 K/V copy at 256K context.
@@ -786,20 +788,32 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
 
     if (ggml_cuda_flash_attn_ext_mma_f16_can_use_quant(ggml_cuda_info().devices[ctx.device].cc, dst)) {
         if constexpr (GGML_CUDA_FA_Q4_0_Q4_0) {
-            if (K->type == GGML_TYPE_Q4_0) {
+            if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_head_size_quant<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
                 return;
             }
         }
         if constexpr (GGML_CUDA_FA_Q4_1_Q4_1) {
-            if (K->type == GGML_TYPE_Q4_1) {
+            if (K->type == GGML_TYPE_Q4_1 && V->type == GGML_TYPE_Q4_1) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_head_size_quant<GGML_TYPE_Q4_1, GGML_TYPE_Q4_1>(ctx, dst);
                 return;
             }
         }
         if constexpr (GGML_CUDA_FA_Q8_0_Q8_0) {
-            if (K->type == GGML_TYPE_Q8_0) {
+            if (K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
                 ggml_cuda_flash_attn_ext_mma_f16_switch_head_size_quant<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_IQ2_KV_IQ2_KV) {
+            if (K->type == GGML_TYPE_IQ2_KV && V->type == GGML_TYPE_IQ2_KV) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_head_size_quant<GGML_TYPE_IQ2_KV, GGML_TYPE_IQ2_KV>(ctx, dst);
+                return;
+            }
+        }
+        if constexpr (GGML_CUDA_FA_Q4_0_IQ2_KV) {
+            if (K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_IQ2_KV) {
+                ggml_cuda_flash_attn_ext_mma_f16_switch_head_size_quant<GGML_TYPE_Q4_0, GGML_TYPE_IQ2_KV>(ctx, dst);
                 return;
             }
         }
@@ -906,6 +920,24 @@ static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, co
     FATTN_VEC_CASES_ALL_D(BF16, F8_E4M3)
     FATTN_VEC_CASES_ALL_D(F8_E4M3, F8_E4M3)
 
+    FATTN_VEC_CASES_ALL_D(F16,  IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(Q4_0, IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(Q4_1, IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(Q5_0, IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(Q5_1, IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(Q8_0, IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(BF16, IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(F8_E4M3, IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, IQ2_KV)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, F16)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, Q4_0)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, Q4_1)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, Q5_0)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, Q5_1)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, Q8_0)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, BF16)
+    FATTN_VEC_CASES_ALL_D(IQ2_KV, F8_E4M3)
+
     return nullptr;
 }
 
@@ -949,6 +981,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_IQ2_KV:
             return true;
         default:
             return false;

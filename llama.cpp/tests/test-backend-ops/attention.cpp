@@ -1776,11 +1776,16 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(40, 2, 2, 8192, 4608, 8, 4, GGML_TYPE_F16, false, false, true));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4, GGML_TYPE_F16, false, false, true));
     // decode: one token per slice, non-f16 K/V take the vec kernel
-    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_IQ2_KV}) {
         for (int64_t n_slices : {1, 3, 8}) {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, n_slices, type_KV));
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
         }
+    }
+    // IQ2_KV symmetric and asymmetric (Q4_0 K + IQ2_KV V) across vec, MMA-F16, and INT8 prefill
+    for (int64_t nb : { 1, 2, 8, 16, 67 }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_IQ2_KV, GGML_TYPE_IQ2_KV));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {16, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0,   GGML_TYPE_IQ2_KV));
     }
     // QSA prefill: a few tokens per slice over their group's cells
     for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
@@ -1789,7 +1794,7 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         }
     }
     // batches over one list, 16 heads per K/V head: the int8 MMA kernel, with incomplete token groups and masked chunks
-    for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_1 }) {
+    for (ggml_type type_KV : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_1, GGML_TYPE_IQ2_KV }) {
         for (int64_t nb : { 16, 67, 256 }) {
             for (bool widening : { false, true }) {
                 test_cases.emplace_back(

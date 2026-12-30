@@ -217,6 +217,20 @@ llama_kv_cache::llama_kv_cache(
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
+            // Optional zero-copy pinned-RAM offload for non-SWA (global) KV cache layers.
+            // Keeps SWA layers and all compute on GPU while freeing GPU VRAM for larger context / weights.
+            const char * env_kv_global_host = getenv("LLAMA_KV_GLOBAL_HOST");
+            if (n_swa == 0 && env_kv_global_host != nullptr && atoi(env_kv_global_host) != 0) {
+                using get_mapped_host_buft_t = ggml_backend_buffer_type_t (*)(ggml_backend_dev_t);
+                auto * reg = ggml_backend_dev_backend_reg(dev);
+                auto * fn = reg ? (get_mapped_host_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_mapped_host_buffer_type") : nullptr;
+                if (fn) {
+                    if (auto * mapped_buft = fn(dev)) {
+                        buft = mapped_buft;
+                    }
+                }
+            }
+
             dev_name = ggml_backend_dev_name(dev);
         }
 
@@ -387,7 +401,11 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            // Keep small Hadamard rotation matrices in fast device VRAM even when KV cache is in mapped host RAM.
+            if (auto * dev = ggml_backend_buft_get_device(buft)) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };

@@ -466,6 +466,46 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     }
 }
 
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_iq2_kv(const void * GGML_CUDA_RESTRICT vx, void * GGML_CUDA_RESTRICT dst, const int64_t i0) {
+    const block_iq2_kv * x = (const block_iq2_kv *) vx;
+
+    static_assert(ne == 2 || ne == 4, "bad ne");
+    const int64_t ib       =  i0 / QK_IQ2_KV;
+    const int     rem      =  i0 % QK_IQ2_KV;
+    const uint8_t packed   =  x[ib].qs[rem >> 2];
+    const int     shift0   = (rem & 3) * 2;
+    const float   d        = __half2float(x[ib].d);
+    const float   d_in     = d * IQ2_KV_C_INNER;
+    const float   d_out    = d * IQ2_KV_C_OUTER;
+
+    float vals[ne];
+#pragma unroll
+    for (int l = 0; l < ne; ++l) {
+        const int c = (packed >> (shift0 + 2 * l)) & 3;
+        const float mag = ((c ^ (c >> 1)) & 1) ? d_in : d_out;
+        vals[l] = (c & 2) ? mag : -mag;
+    }
+
+    if constexpr (std::is_same_v<T, half>) {
+#ifdef FP16_AVAILABLE
+#pragma unroll
+        for (int l0 = 0; l0 < ne; l0 += 2) {
+            ((half2 *) dst)[l0 / 2] = make_half2(vals[l0 + 0], vals[l0 + 1]);
+        }
+#else
+        NO_DEVICE_CODE;
+#endif // FP16_AVAILABLE
+    } else if constexpr (std::is_same_v<T, float>) {
+#pragma unroll
+        for (int l = 0; l < ne; ++l) {
+            ((float *) dst)[l] = vals[l];
+        }
+    } else {
+        static_assert(std::is_same_v<T, void>, "unsupported type");
+    }
+}
+
 // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
 // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
 // dequantize_KV writes ne values per call. The data is loaded synchronously, also where FP16 data would use cp.async.
@@ -553,6 +593,10 @@ template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, false, KV_indirection, use_swizzle, block_q8_0, half2> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, use_swizzle, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
 
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool KV_indirection, bool use_swizzle>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, use_cp_async, oob_check, false, KV_indirection, use_swizzle, block_iq2_kv, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, use_swizzle, block_iq2_kv, half2, 4, dequantize_V_iq2_kv<half, 4>> {};
+
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, float> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, false, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
@@ -560,6 +604,10 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q8_0, float> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, false, block_q8_0, float, 4, dequantize_V_q8_0<float, 4>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_iq2_kv, float> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, false, block_iq2_kv, float, 4, dequantize_V_iq2_kv<float, 4>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle, typename T_src, typename T_dst>
 static __device__ __forceinline__ void flash_attn_load_tile(
@@ -589,6 +637,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return block_q4_1{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
+    } else if constexpr (type == GGML_TYPE_IQ2_KV) {
+        return block_iq2_kv{};
     } else {
         static_assert(type == -1, "bad type");
     }
