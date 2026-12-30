@@ -4,5 +4,11 @@
     "expires": "2026-12-23T01:31:00+00:00",
     "owner": "https://ampcode.com/threads/T-01a2a00f-f07d-7007-921c-780bd611d607",
     "since": "2026-12-22T23:31:00+00:00"
+  },
+  "legion": {
+    "doing": "Switch to fd30-iq3out + v7F-fr24k + BATCH=256 + q8_0 SWA for ~750 MiB free VRAM",
+    "expires": "2026-12-30T01:46:10+00:00",
+    "owner": "antigravity",
+    "since": "2026-12-30T01:31:10+00:00"
   }
 }
