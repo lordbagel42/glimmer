@@ -51,6 +51,12 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
     // is active, and the server divides the nodes when more slots are active.
     let ctx = setting("CTX", "262144")
     let kv_global = setting("KV_GLOBAL", "q4_0")
+    let kv_global_k = setting("KV_GLOBAL_K", kv_global)
+    let kv_global_v = setting("KV_GLOBAL_V", kv_global)
+    let kv_global_host = setting("KV_GLOBAL_HOST", "0")
+    if kv_global_host != "0" && kv_global_host != "1" {
+        fail Stop { message: "KV_GLOBAL_HOST must be 0 or 1" }
+    }
     let kv_swa_k = setting("KV_SWA_K", "q8_0")
     let kv_swa_v = setting("KV_SWA_V", "q8_0")
     let draft_kv_k = setting("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K", "q4_0")
@@ -109,6 +115,7 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
         "DFLASH2_TREE_NODES_3=${setting("DFLASH2_TREE_NODES_3", "10")}",
         "DFLASH2_TREE_NODES_4=${setting("DFLASH2_TREE_NODES_4", "8")}",
     ]
+    if kv_global_host == "1" { env.push("LLAMA_KV_GLOBAL_HOST=1") }
     env.append_move(prose_env(prose)?)
 
     // Keep the embeddings on the CPU, and the last OFFLOAD_LAYERS target layers too when VRAM is short.
@@ -139,8 +146,8 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
         "--parallel", setting("PARALLEL", "3"),
         "--kv-unified",
         "--flash-attn", "on",
-        "--cache-type-k", kv_global.clone(),
-        "--cache-type-v", kv_global.clone(),
+        "--cache-type-k", kv_global_k.clone(),
+        "--cache-type-v", kv_global_v.clone(),
         "--cache-type-k-swa", kv_swa_k.clone(),
         "--cache-type-v-swa", kv_swa_v.clone(),
         "--cache-ram", setting("CACHE_RAM", "8192"),
@@ -159,7 +166,9 @@ pub fn plan_launch(dir: str) -> Launch needs { std.sys.Env, std.sys.Fs } fails {
         "--metrics",
         "--alias", "muse-glimmer-1.5-30b-uncensored",
     ])
-    let summary = "port $port (ctx=$ctx, kv=$kv_global/$kv_swa_k, vision=$vision, tree=$tree_nodes, mode=$prose)"
+    let kv_desc = if kv_global_k == kv_global_v { kv_global_k } else { "$kv_global_k:$kv_global_v" }
+    let kv_loc = if kv_global_host == "1" { "(host)" } else { "" }
+    let summary = "port $port (ctx=$ctx, kv=$kv_desc$kv_loc/$kv_swa_k, vision=$vision, tree=$tree_nodes, mode=$prose)"
     Launch { env, args, files, port, summary }
 }
 

@@ -64,6 +64,20 @@ test "GPU vision starts without the drafter" {
     }
 }
 
+test "KV_GLOBAL_K, KV_GLOBAL_V and KV_GLOBAL_HOST configure 512K KV modes" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("CTX", "524288")
+        std.sys.Env.Test.set("KV_GLOBAL_K", "q4_0")
+        std.sys.Env.Test.set("KV_GLOBAL_V", "iq2_kv")
+        std.sys.Env.Test.set("KV_GLOBAL_HOST", "1")
+        let launch = plan_launch("/g")?
+        assert has_pair(launch.args, "--ctx-size", "524288")
+        assert has_pair(launch.args, "--cache-type-k", "q4_0")
+        assert has_pair(launch.args, "--cache-type-v", "iq2_kv")
+        assert launch.env.contains("LLAMA_KV_GLOBAL_HOST=1")
+    }
+}
+
 test "locks.json is sorted, indented and ASCII, as lock.py wrote it" {
     let locks: Map<str, Lock> = Map.new()
     locks.insert("server", Lock { doing: "é", expires: "e", owner: "o", since: "s" })
